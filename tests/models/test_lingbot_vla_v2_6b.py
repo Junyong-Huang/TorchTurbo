@@ -245,3 +245,67 @@ def test_prepare_inputs_preserves_vla_fields(model):
     assert prepared["state"] is state
     assert prepared["actions"] is actions
     assert prepared["pixel_values"] is source_inputs["pixel_values"]
+
+
+def test_vla_input_contract_covers_media_and_state(model):
+    assert {"pixel_values", "image_grid_thw"} <= set(model.multimodal_input_keys)
+    assert {"state", "actions", "actions_mask"} <= set(model.vla_input_keys)
+
+
+def test_prepare_inputs_rejects_attention_mask(model):
+    with pytest.raises(ValueError, match="attention_mask"):
+        model.on_prepare_inputs(
+            {
+                "input_ids": torch.tensor([[1, 2, 3, 4]]),
+                "attention_mask": torch.ones(1, 4, dtype=torch.long),
+                "cu_seq_lens_q": torch.tensor([0, 4]),
+                "cu_seq_lens_k": torch.tensor([0, 4]),
+            }
+        )
+
+
+def test_multimodal_forward_fuses_image_patches():
+    config = tiny_config(image_token_id=127, video_token_id=126)
+    model = TurboLingbotVLAV2ForConditionalGeneration(config).eval()
+    inner = model.model.qwenvl_with_expert.qwenvl.model
+
+    # A 32x32 image with patch 16 and merge 2 yields four patches and one
+    # merged image token, which keeps the tiny vision tower cheap.
+    image_grid_thw = torch.tensor([[1, 2, 2]])
+    num_patches = 4
+    patch_width = (
+        config.vision_config.in_channels
+        * config.vision_config.temporal_patch_size
+        * config.vision_config.patch_size
+        * config.vision_config.patch_size
+    )
+    image_a = torch.randn(num_patches, patch_width)
+    image_b = torch.randn(num_patches, patch_width)
+    input_ids = torch.tensor([[1, 2, 3, 127, 4, 5]])
+    attention_mask = torch.ones_like(input_ids)
+
+    with torch.no_grad():
+        outputs = model(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            pixel_values=image_a,
+            image_grid_thw=image_grid_thw,
+        )
+        hidden_a = inner(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            pixel_values=image_a,
+            image_grid_thw=image_grid_thw,
+        ).last_hidden_state
+        hidden_b = inner(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            pixel_values=image_b,
+            image_grid_thw=image_grid_thw,
+        ).last_hidden_state
+
+    assert outputs.logits.shape == (1, 6, config.text_config.vocab_size)
+    assert torch.isfinite(outputs.logits).all()
+    # Tokens before the image cannot see it; the image token itself must.
+    assert torch.equal(hidden_a[:, :3], hidden_b[:, :3])
+    assert (hidden_a[:, 3] - hidden_b[:, 3]).abs().max() > 0

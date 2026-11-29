@@ -53,7 +53,10 @@ class LingbotVLAV2Config(Qwen3VLConfig):
         num_action_expert_layers: Depth of the token-MoE action expert.
         expert_hidden_size: Action expert hidden width.
         num_experts: Token-MoE routed expert count.
-        top_k: Token-MoE routed experts per token.
+        moe_top_k: Token-MoE routed experts per token. Named ``moe_top_k``
+            because ``Qwen3VLConfig.top_k`` is the generation top-k.
+        norm_topk_prob: Renormalize the selected router weights (the official
+            token config always sets this to True).
         router_activation: Router score activation.
         routed_scaling_factor: Scale applied to the routed branch.
         token_moe_intermediate_size: Routed expert FFN width.
@@ -84,7 +87,8 @@ class LingbotVLAV2Config(Qwen3VLConfig):
         expert_hidden_size: int = 768,
         expert_intermediate_size: int = 2752,
         num_experts: int = 32,
-        top_k: int = 4,
+        moe_top_k: int = 4,
+        norm_topk_prob: bool = True,
         router_activation: str = "sigmoid",
         routed_scaling_factor: float = 4.0,
         token_moe_intermediate_size: int = 512,
@@ -116,7 +120,8 @@ class LingbotVLAV2Config(Qwen3VLConfig):
         self.expert_hidden_size = expert_hidden_size
         self.expert_intermediate_size = expert_intermediate_size
         self.num_experts = num_experts
-        self.top_k = top_k
+        self.moe_top_k = moe_top_k
+        self.norm_topk_prob = norm_topk_prob
         self.router_activation = router_activation
         self.routed_scaling_factor = routed_scaling_factor
         self.token_moe_intermediate_size = token_moe_intermediate_size

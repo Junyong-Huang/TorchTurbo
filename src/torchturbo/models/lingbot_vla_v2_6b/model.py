@@ -33,6 +33,7 @@ from transformers.models.qwen3_vl.modeling_qwen3_vl import (
 )
 
 from torchturbo.engine.config import EngineConfig, ParameterGroup
+from torchturbo.parallel import FSDPParallelPlan
 from torchturbo.runtime import get_device_runtime
 
 from ..base import TurboVLMModel
@@ -252,6 +253,38 @@ class TurboLingbotVLAV2ForConditionalGeneration(TurboVLMModel, PreTrainedModel):
                 config.text_config._attn_implementation = "eager"
                 config.vision_config._attn_implementation = "eager"
             yield
+
+    @classmethod
+    def get_default_parallel_plan(cls) -> FSDPParallelPlan:
+        """Return the FSDP2 plan with SP=1 and EP=1.
+
+        The plan covers the backbone text stack, the vision tower and the
+        token-MoE action expert. ``sp_size`` and ``ep_size`` stay at 1 because
+        the workload is short-sequence and the fused expert split is reserved
+        for a later adaptation.
+        """
+        from .parallel_plan import get_parallel_plan
+
+        return get_parallel_plan()
+
+    def on_parallelized(self, parallel_context: dict[str, Any]) -> None:
+        """Validate that expert parallelism is not enabled.
+
+        The fused expert tensors are not split yet, so an EP > 1 run would
+        silently replicate every expert. Fail loudly instead.
+
+        Args:
+            parallel_context: Backend EP/SP/DP context assembled after sharding.
+
+        Raises:
+            NotImplementedError: If ``ep_size`` is greater than 1.
+        """
+        ep_size = parallel_context["ep"]["ep_size"]
+        if ep_size != 1:
+            raise NotImplementedError(
+                "LingBot-VLA-V2 keeps EP=1 for the first adaptation; the fused "
+                f"expert split is not implemented, got ep_size={ep_size}."
+            )
 
     def get_input_embeddings(self) -> nn.Module:
         return self.model.qwenvl_with_expert.qwenvl.model.language_model.embed_tokens

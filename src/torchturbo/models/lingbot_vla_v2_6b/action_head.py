@@ -188,8 +188,9 @@ class FlowMatchingActionHead:
 
     The loss is the official ``FlowMatchingV2`` objective: the velocity target
     is ``noise - actions``, the prediction is ``action_out_proj`` applied to
-    the action-token outputs, and only the leading ``action_dim`` action
-    dimensions are averaged. Auxiliary MoE / distillation terms are owned by
+    the action-token outputs, and the reduction averages the leading
+    ``action_dim`` action dimensions or, when ``actions_mask`` is supplied, the
+    mask-selected elements. Auxiliary MoE / distillation terms are owned by
     their own modules, not by this head.
 
     Args:
@@ -329,6 +330,7 @@ class FlowMatchingActionHead:
         noise: Tensor | None = None,
         time: Tensor | None = None,
         hidden_states: Tensor | None = None,
+        actions_mask: Tensor | None = None,
     ) -> dict[str, Any]:
         """Run one flow-matching head step and return the action dictionary.
 
@@ -346,6 +348,11 @@ class FlowMatchingActionHead:
                 suffix embeddings are used directly as the projection input;
                 that projection-only path isolates the head from the action
                 expert for CPU shape checks.
+            actions_mask: Optional boolean loss mask
+                ``[batch, chunk_size, max_action_dim]``, True where the action
+                element is supervised. When omitted the loss averages the
+                leading ``action_dim`` dimensions, matching the official
+                no-joint-mask branch.
 
         Returns:
             Action dictionary:
@@ -356,14 +363,16 @@ class FlowMatchingActionHead:
               ``[batch, chunk, max_action_dim]``.
             * ``time``: flow-matching time ``[batch]``.
             * ``noise``: flow-matching noise ``[batch, chunk, max_action_dim]``.
-            * ``loss``: mean flow-matching loss over the leading
-              ``action_dim`` dimensions, a differentiable scalar.
+            * ``loss``: mean flow-matching loss over the supervised action
+              elements, a differentiable scalar.
             * ``metrics``: detached auxiliary values for logging:
-              ``loss`` (scalar copy) and ``batch_mean_loss``
-              (``[batch]`` per-sample means).
+              ``loss`` (scalar copy), ``batch_mean_loss`` (``[batch]``
+              per-sample means) and ``valid_action_count`` (number of
+              supervised elements, a scalar).
 
         Raises:
-            ValueError: If any input has an incompatible shape.
+            ValueError: If any input has an incompatible shape, or if the mask
+                supervises no action element.
         """
         self._check_state_shape(state)
         self._check_action_shape(actions)
@@ -415,12 +424,26 @@ class FlowMatchingActionHead:
         # noise to the ground-truth action chunk.
         velocity_target = noise - actions
         elementwise_loss = self._elementwise_loss(velocity, velocity_target)
-        # Padded action dimensions carry no supervision; the official policy
-        # averages only the leading ``action_dim`` dimensions when no joint mask
-        # is supplied.
-        elementwise_loss = elementwise_loss[:, :, : self.action_dim]
-        batch_mean_loss = elementwise_loss.mean(dim=(1, 2))
-        loss = elementwise_loss.mean()
+        if actions_mask is None:
+            # Padded action dimensions carry no supervision; the official
+            # policy averages only the leading ``action_dim`` dimensions when
+            # no joint mask is supplied.
+            elementwise_loss = elementwise_loss[:, :, : self.action_dim]
+            batch_mean_loss = elementwise_loss.mean(dim=(1, 2))
+            loss = elementwise_loss.mean()
+            valid_action_count = loss.new_tensor(float(elementwise_loss.numel()))
+        else:
+            self._check_actions_mask_shape(actions_mask, batch_size)
+            mask = actions_mask.to(dtype=elementwise_loss.dtype)
+            masked_loss = elementwise_loss * mask
+            # Official masked reduction: per-sample mean over valid elements,
+            # and a global mean over the mask count.
+            valid_counts = mask.sum(dim=(1, 2)).clamp(min=1)
+            batch_mean_loss = masked_loss.sum(dim=(1, 2)) / valid_counts
+            loss = masked_loss.sum() / mask.sum().clamp(min=1)
+            valid_action_count = actions_mask.sum().detach().to(
+                device=loss.device, dtype=loss.dtype
+            )
 
         return {
             "actions": velocity[:, :, : self.action_dim],
@@ -432,6 +455,7 @@ class FlowMatchingActionHead:
             "metrics": {
                 "loss": loss.detach(),
                 "batch_mean_loss": batch_mean_loss.detach(),
+                "valid_action_count": valid_action_count,
             },
         }
 
@@ -498,6 +522,31 @@ class FlowMatchingActionHead:
             raise ValueError(
                 "hidden_states must cover at least chunk_size="
                 f"{self.chunk_size} positions, got {hidden_states.shape[1]}"
+            )
+
+    def _check_actions_mask_shape(
+        self, actions_mask: Tensor, batch_size: int
+    ) -> None:
+        expected_tail = (self.chunk_size, self.max_action_dim)
+        if actions_mask.ndim != 3 or tuple(actions_mask.shape[1:]) != expected_tail:
+            raise ValueError(
+                "actions_mask must be shaped [batch, chunk_size="
+                f"{self.chunk_size}, max_action_dim={self.max_action_dim}], "
+                f"got {tuple(actions_mask.shape)}"
+            )
+        if actions_mask.shape[0] != batch_size:
+            raise ValueError(
+                "actions_mask batch dimension must match actions, got "
+                f"{actions_mask.shape[0]} and {batch_size}"
+            )
+        if actions_mask.dtype != torch.bool:
+            raise ValueError(
+                f"actions_mask must be bool, got {actions_mask.dtype}"
+            )
+        if not actions_mask.any():
+            raise ValueError(
+                "actions_mask supervises no action element; check the "
+                "collated action chunk and action_is_pad"
             )
 
 

@@ -2,15 +2,21 @@
 # Short SFT convergence verification entry point for LingBot-VLA-V2 6B.
 #
 # Usage:
-#   bash scripts/verify/lingbot_vla_v2_6b_convergence.sh \
-#       --short-sft --report reports/convergence/lingbot_vla_v2_6b.md
+#   bash scripts/verify/lingbot_vla_v2_6b_convergence.sh --short-sft \
+#       [--eval --baseline official] \
+#       --report reports/convergence/lingbot_vla_v2_6b.md
 #
 # The verified protocol is the CPU-truncated one: 2 text layers, 1 vision
 # layer, fp32, eager attention, eager token-MoE fallback, no compile, single
 # process, random initialization (the 28 GB checkpoint is never downloaded).
 # The run trains the combined language and flow-matching action loss for a
 # short budget, records every step, and fails unless the total, language and
-# action losses drop and trend down. The CPU run takes seconds.
+# action losses drop and trend down.
+#
+# With --eval the run also evaluates the short SFT task samples and unseen
+# held-out samples before and after training, using the official Euler
+# sampler and the transcribed official reference implementation as the
+# baseline. --baseline defaults to official when --eval is set.
 #
 # The full scale GPU protocol needs the cluster resource approval and the GPU
 # SFT profile; it is not part of this CPU verification.
@@ -40,9 +46,15 @@ LAYERS=""
 WINDOW=""
 MIN_RELATIVE_DROP=""
 SEED=""
+EVAL_SAMPLES=""
+EVAL_OFFSET=""
+HELD_OUT_SAMPLES=""
+HELD_OUT_OFFSET=""
+NUM_STEPS=""
+ATOL=""
 
 usage() {
-    sed -n '2,19p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '2,24p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 die() {
@@ -67,6 +79,36 @@ while [[ $# -gt 0 ]]; do
         --baseline)
             require_value "$@"
             BASELINE="$2"
+            shift 2
+            ;;
+        --eval-samples)
+            require_value "$@"
+            EVAL_SAMPLES="$2"
+            shift 2
+            ;;
+        --eval-offset)
+            require_value "$@"
+            EVAL_OFFSET="$2"
+            shift 2
+            ;;
+        --held-out-samples)
+            require_value "$@"
+            HELD_OUT_SAMPLES="$2"
+            shift 2
+            ;;
+        --held-out-offset)
+            require_value "$@"
+            HELD_OUT_OFFSET="$2"
+            shift 2
+            ;;
+        --num-steps)
+            require_value "$@"
+            NUM_STEPS="$2"
+            shift 2
+            ;;
+        --atol)
+            require_value "$@"
+            ATOL="$2"
             shift 2
             ;;
         --report)
@@ -123,9 +165,14 @@ if [[ "${SHORT_SFT}" == "0" ]]; then
     die "--short-sft is required; this script is the short SFT" \
         "convergence verification, not a serving benchmark"
 fi
-if [[ "${EVAL}" == "1" || -n "${BASELINE}" ]]; then
-    die "--eval/--baseline are not implemented yet; the eval comparison" \
-        "slice adds the downstream evaluation and the official baseline"
+if [[ "${EVAL}" == "0" && -n "${BASELINE}" ]]; then
+    die "--baseline requires --eval"
+fi
+if [[ "${EVAL}" == "1" && -z "${BASELINE}" ]]; then
+    BASELINE="official"
+fi
+if [[ -n "${BASELINE}" && "${BASELINE}" != "official" ]]; then
+    die "unknown baseline '${BASELINE}'; expected 'official'"
 fi
 if [[ -z "${REPORT}" ]]; then
     die "--report must not be empty"
@@ -150,6 +197,28 @@ if [[ -n "${WINDOW}" && ! "${WINDOW}" =~ ^[1-9][0-9]*$ ]]; then
 fi
 if [[ -n "${SEED}" && ! "${SEED}" =~ ^[0-9]+$ ]]; then
     die "--seed must be a non-negative integer, got '${SEED}'"
+fi
+if [[ -n "${EVAL_SAMPLES}" && ! "${EVAL_SAMPLES}" =~ ^[1-9][0-9]*$ ]]; then
+    die "--eval-samples must be a positive integer, got '${EVAL_SAMPLES}'"
+fi
+if [[ -n "${HELD_OUT_SAMPLES}" ]] \
+    && ! "${HELD_OUT_SAMPLES}" =~ ^[1-9][0-9]*$; then
+    die "--held-out-samples must be a positive integer, got " \
+        "'${HELD_OUT_SAMPLES}'"
+fi
+if [[ -n "${EVAL_OFFSET}" && ! "${EVAL_OFFSET}" =~ ^[0-9]+$ ]]; then
+    die "--eval-offset must be a non-negative integer, got '${EVAL_OFFSET}'"
+fi
+if [[ -n "${HELD_OUT_OFFSET}" && ! "${HELD_OUT_OFFSET}" =~ ^[0-9]+$ ]]; then
+    die "--held-out-offset must be a non-negative integer, got " \
+        "'${HELD_OUT_OFFSET}'"
+fi
+if [[ -n "${NUM_STEPS}" && ! "${NUM_STEPS}" =~ ^[1-9][0-9]*$ ]]; then
+    die "--num-steps must be a positive integer, got '${NUM_STEPS}'"
+fi
+if [[ -n "${ATOL}" ]] && ! awk -v value="${ATOL}" \
+    'BEGIN { exit !(value ~ /^[0-9]+([.][0-9]+)?$/ && value >= 0) }'; then
+    die "--atol must be a non-negative number, got '${ATOL}'"
 fi
 if [[ -n "${MIN_RELATIVE_DROP}" ]] && ! awk -v value="${MIN_RELATIVE_DROP}" \
     'BEGIN { exit !(value ~ /^[0-9]+([.][0-9]+)?$/ && value <= 1) }'; then
@@ -181,6 +250,27 @@ if [[ -n "${MIN_RELATIVE_DROP}" ]]; then
 fi
 if [[ -n "${SEED}" ]]; then
     ARGS+=(--seed "${SEED}")
+fi
+if [[ "${EVAL}" == "1" ]]; then
+    ARGS+=(--eval --baseline "${BASELINE}")
+fi
+if [[ -n "${EVAL_SAMPLES}" ]]; then
+    ARGS+=(--eval-samples "${EVAL_SAMPLES}")
+fi
+if [[ -n "${EVAL_OFFSET}" ]]; then
+    ARGS+=(--eval-offset "${EVAL_OFFSET}")
+fi
+if [[ -n "${HELD_OUT_SAMPLES}" ]]; then
+    ARGS+=(--held-out-samples "${HELD_OUT_SAMPLES}")
+fi
+if [[ -n "${HELD_OUT_OFFSET}" ]]; then
+    ARGS+=(--held-out-offset "${HELD_OUT_OFFSET}")
+fi
+if [[ -n "${NUM_STEPS}" ]]; then
+    ARGS+=(--num-steps "${NUM_STEPS}")
+fi
+if [[ -n "${ATOL}" ]]; then
+    ARGS+=(--atol "${ATOL}")
 fi
 
 echo "running short SFT convergence:" \

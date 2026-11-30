@@ -83,8 +83,8 @@ class ConvergenceCriteria:
 
 
 @dataclass(frozen=True)
-class CurveCheck:
-    """One pass/fail check over a smoothed curve."""
+class CheckResult:
+    """One pass/fail convergence or evaluation check."""
 
     name: str
     passed: bool
@@ -96,14 +96,14 @@ class ConvergenceReport:
     """Trends and checks derived from one short SFT run."""
 
     trends: tuple[CurveTrend, ...]
-    checks: tuple[CurveCheck, ...]
+    checks: tuple[CheckResult, ...]
 
     @property
     def passed(self) -> bool:
         """Whether every convergence check passed."""
         return all(check.passed for check in self.checks)
 
-    def failed_checks(self) -> tuple[CurveCheck, ...]:
+    def failed_checks(self) -> tuple[CheckResult, ...]:
         """Return the checks that did not pass."""
         return tuple(check for check in self.checks if not check.passed)
 
@@ -209,7 +209,7 @@ def assess_convergence(
         min_drop = criteria.min_drop_for(name)
         drop_passed = trend.relative_drop >= min_drop
         checks.append(
-            CurveCheck(
+            CheckResult(
                 name=f"{name} relative drop",
                 passed=drop_passed,
                 detail=(
@@ -221,7 +221,7 @@ def assess_convergence(
         )
         slope_passed = trend.slope <= 0.0
         checks.append(
-            CurveCheck(
+            CheckResult(
                 name=f"{name} slope",
                 passed=slope_passed,
                 detail=f"{trend.slope:.6f} <= 0.000000",
@@ -235,7 +235,7 @@ __all__ = [
     "CURVE_SERIES",
     "ConvergenceCriteria",
     "ConvergenceReport",
-    "CurveCheck",
+    "CheckResult",
     "CurveTrend",
     "assess_convergence",
     "summarize_curve",

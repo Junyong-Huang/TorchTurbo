@@ -1,0 +1,81 @@
+# CPU smoke profile for LingBot-VLA-V2 6B SFT.
+#
+# The profile derives from the checkpoint backbone config and truncates the
+# text stack to 2 layers and the vision tower to 1 layer. Backbone and vision
+# widths are reduced and special-token ids point at the synthetic smoke
+# tokenizer, so 20 optimizer steps run on a laptop CPU in seconds. The action
+# contract keeps the checkpoint widths (55 state / 55 action / 8 loss-bearing
+# action dims / 6-step chunk) because the flow-matching head is shaped by it.
+#
+# CPU policy: fp32, eager attention, eager token-MoE, no compile, no gradient
+# checkpointing, single process. The L3/L4 GPU profile is a separate task.
+
+model:
+  config_path: hf/lingbot-vla-v2-6b/config.json
+  num_layers: 2
+  num_vision_layers: 1
+  dtype: fp32
+  attn_implementation: eager
+  moe_implementation: eager
+  expert_hidden_size: 16
+  chunk_size: 6
+  max_state_dim: 55
+  max_action_dim: 55
+  action_dim: 8
+  token_ids:
+    image_token_id: 7
+    video_token_id: 11
+    vision_start_token_id: 5
+    vision_end_token_id: 6
+  text_overrides:
+    vocab_size: 128
+    bos_token_id: 0
+    eos_token_id: 1
+    hidden_size: 32
+    intermediate_size: 64
+    num_attention_heads: 2
+    num_key_value_heads: 1
+    head_dim: 16
+    max_position_embeddings: 512
+    rope_scaling:
+      rope_type: default
+      mrope_section: [4, 3, 3]
+      mrope_interleaved: true
+  vision_overrides:
+    hidden_size: 32
+    intermediate_size: 64
+    num_heads: 2
+    out_hidden_size: 32
+    num_position_embeddings: 16
+    deepstack_visual_indexes: [0]
+
+data:
+  source: synthetic
+  num_samples: 8
+  image_size: 256
+  camera: wrist_right
+  state_dim: 51
+  action_dim: 8
+  chunk_size: 6
+
+training:
+  device: cpu
+  dtype: fp32
+  batch_size: 1
+  max_steps: 20
+  learning_rate: 0.001
+  weight_decay: 0.0
+  seed: 0
+  compile: false
+  gradient_checkpointing: false
+  optimizer:
+    name: adamw
+    betas: [0.9, 0.999]
+    eps: 1.0e-8
+  loss:
+    language_loss_weight: 1.0
+    action_loss_weight: 1.0
+  parallel:
+    ep_size: 1
+    sp_size: 1
+    dp_size: 1

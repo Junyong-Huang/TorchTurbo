@@ -15,10 +15,13 @@ from __future__ import annotations
 import math
 import sys
 import types
+from dataclasses import replace
+from pathlib import Path
 
 import pytest
 import torch
 import torch.nn.functional as F
+import yaml
 
 from torchturbo.models.lingbot_vla_v2_6b import lf_template, swift_template
 from torchturbo.models.lingbot_vla_v2_6b.action_head import (
@@ -27,6 +30,10 @@ from torchturbo.models.lingbot_vla_v2_6b.action_head import (
 )
 from torchturbo.models.lingbot_vla_v2_6b.configuration_lingbot_vla_v2_6b import (
     LingbotVLAV2Config,
+)
+from torchturbo.models.lingbot_vla_v2_6b.sft_config import (
+    LingbotVLAV2SFTConfig,
+    load_sft_config,
 )
 from torchturbo.models.lingbot_vla_v2_6b.sft_data import (
     IGNORE_INDEX,
@@ -81,6 +88,9 @@ _SPECIAL_IDS = {
     "<|im_start|>": 8,
     "<|im_end|>": 9,
 }
+
+ROOT = Path(__file__).resolve().parents[2]
+SMOKE_CONFIG = ROOT / "configs" / "sft" / "lingbot_vla_v2_6b_smoke.yaml"
 
 
 class FakeTokenizer:
@@ -643,3 +653,153 @@ def test_sft_loss_rejects_invalid_weights(action_head):
         LingbotVLAV2SFTLoss(
             action_head, language_loss_weight=0.0, action_loss_weight=0.0
         )
+
+
+@pytest.fixture(scope="module")
+def smoke_config() -> LingbotVLAV2SFTConfig:
+    return load_sft_config(SMOKE_CONFIG)
+
+
+def test_smoke_config_pins_the_cpu_policy(smoke_config):
+    model = smoke_config.model
+    data = smoke_config.data
+    training = smoke_config.training
+
+    assert model.num_layers == 2
+    assert model.num_vision_layers == 1
+    assert model.dtype == "fp32"
+    assert model.attn_implementation == "eager"
+    assert model.moe_implementation == "eager"
+    assert model.chunk_size == 6
+    assert model.max_state_dim == 55
+    assert model.max_action_dim == 55
+    assert model.action_dim == 8
+    assert data.camera == "wrist_right"
+    assert data.image_size == 256
+    assert data.state_dim == 51
+    assert data.chunk_size == model.chunk_size
+    assert data.action_dim == model.action_dim
+    assert training.device == "cpu"
+    assert training.dtype == "fp32"
+    assert training.compile is False
+    assert training.gradient_checkpointing is False
+    assert training.batch_size == 1
+    assert training.max_steps == 20
+    assert training.ep_size == 1
+    assert training.sp_size == 1
+    assert training.dp_size == 1
+    assert training.optimizer.name == "adamw"
+    assert training.language_loss_weight == 1.0
+    assert training.action_loss_weight == 1.0
+
+
+def test_smoke_config_builds_the_truncated_vla_model(smoke_config):
+    config = smoke_config.build_model_config(ROOT)
+
+    assert isinstance(config, LingbotVLAV2Config)
+    assert config.text_config.num_hidden_layers == 2
+    assert config.vision_config.depth == 1
+    assert config.text_config.hidden_size == 32
+    assert config.text_config.intermediate_size == 64
+    assert config.text_config.vocab_size == 128
+    assert config.text_config.max_position_embeddings == 512
+    assert config.vision_config.hidden_size == 32
+    assert config.vision_config.out_hidden_size == 32
+    assert config.vision_config.spatial_merge_size == 2
+    assert config.expert_hidden_size == 16
+    assert config.chunk_size == 6
+    assert config.max_state_dim == 55
+    assert config.max_action_dim == 55
+    assert config.action_dim == 8
+    assert config.moe_implementation == "eager"
+    assert config.text_config._attn_implementation == "eager"
+    assert config.vision_config._attn_implementation == "eager"
+    assert config.image_token_id == 7
+    assert config.vision_start_token_id == 5
+    assert config.vision_end_token_id == 6
+    assert config.text_config.eos_token_id == 1
+    assert "wrist_right" in config.cameras
+
+
+def _replace_profile(smoke_config, *, model=None, data=None, training=None):
+    return LingbotVLAV2SFTConfig(
+        model=model or smoke_config.model,
+        data=data or smoke_config.data,
+        training=training or smoke_config.training,
+    )
+
+
+def test_cpu_policy_rejects_bf16(smoke_config):
+    profile = _replace_profile(
+        smoke_config,
+        model=replace(smoke_config.model, dtype="bf16"),
+        training=replace(smoke_config.training, dtype="bf16"),
+    )
+    with pytest.raises(ValueError, match="fp32"):
+        profile.validate()
+
+
+def test_cpu_policy_rejects_compile(smoke_config):
+    profile = _replace_profile(
+        smoke_config,
+        training=replace(smoke_config.training, compile=True),
+    )
+    with pytest.raises(ValueError, match="compile"):
+        profile.validate()
+
+
+def test_cpu_policy_rejects_process_parallelism(smoke_config):
+    profile = _replace_profile(
+        smoke_config,
+        training=replace(smoke_config.training, ep_size=2),
+    )
+    with pytest.raises(ValueError, match="single-process"):
+        profile.validate()
+
+
+def test_smoke_config_rejects_action_width_mismatch(smoke_config):
+    profile = _replace_profile(
+        smoke_config,
+        data=replace(smoke_config.data, action_dim=7),
+    )
+    with pytest.raises(ValueError, match="action_dim"):
+        profile.validate()
+
+
+def test_smoke_config_rejects_zero_loss_weights(smoke_config):
+    profile = _replace_profile(
+        smoke_config,
+        training=replace(
+            smoke_config.training,
+            language_loss_weight=0.0,
+            action_loss_weight=0.0,
+        ),
+    )
+    with pytest.raises(ValueError, match="at least one"):
+        profile.validate()
+
+
+def test_smoke_config_rejects_unknown_yaml_keys(tmp_path, smoke_config):
+    payload = yaml.safe_load(SMOKE_CONFIG.read_text(encoding="utf-8"))
+    payload["training"]["unexpected_option"] = 1
+    target = tmp_path / "bad_smoke.yaml"
+    target.write_text(yaml.safe_dump(payload), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="unknown keys"):
+        load_sft_config(target)
+
+
+def test_smoke_config_rejects_unknown_model_overrides(smoke_config):
+    profile = _replace_profile(
+        smoke_config,
+        model=replace(
+            smoke_config.model, text_overrides={"not_a_field": 1}
+        ),
+    )
+    with pytest.raises(ValueError, match="text_overrides"):
+        profile.build_model_config(ROOT)
+
+
+def test_smoke_config_requires_the_checkpoint_config(smoke_config, tmp_path):
+    with pytest.raises(FileNotFoundError, match="checkpoint config"):
+        smoke_config.build_model_config(tmp_path)

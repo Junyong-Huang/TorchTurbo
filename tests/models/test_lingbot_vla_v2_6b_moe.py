@@ -379,3 +379,166 @@ def test_fused_group_gemm_path_is_reserved_for_gpu():
         block._fused_expert_forward(
             hidden.reshape(-1, 16), weights, selected
         )
+
+
+def test_config_matches_official_moe_fields():
+    config = load_vla_config(HF_CONFIG, num_layers=2, num_vision_layers=1)
+
+    assert config.num_action_expert_layers == 36
+    assert config.moe_layers == tuple(range(36))
+    assert config.num_experts == 32
+    assert config.moe_top_k == 4
+    assert config.router_activation == "sigmoid"
+    assert config.routed_scaling_factor == 4.0
+    assert config.moe_implementation == "fused"
+    assert config.norm_topk_prob is True
+    assert config.expert_hidden_size == 768
+    assert config.token_moe_intermediate_size == 512
+    assert config.token_shared_intermediate_size == 704
+    assert config.use_shared_expert_gate is False
+
+
+def test_all_36_layers_build_at_checkpoint_prefix():
+    config = tiny_config(
+        num_action_expert_layers=36, moe_layers=tuple(range(36))
+    )
+
+    class ExpertStack(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.layers = torch.nn.ModuleList(
+                [torch.nn.Module() for _ in range(36)]
+            )
+            for layer_idx in range(36):
+                self.layers[layer_idx].mlp = build_action_expert_mlp(
+                    config, layer_idx
+                )
+
+    stack = ExpertStack()
+    checkpoint_root = "model.qwenvl_with_expert.qwen_expert.model"
+    keys = {f"{checkpoint_root}.{name}" for name in stack.state_dict()}
+    for layer_idx in range(36):
+        prefix = f"{checkpoint_root}.layers.{layer_idx}.mlp"
+        assert f"{prefix}.gate.weight" in keys
+        assert f"{prefix}.experts.gate_proj" in keys
+        assert f"{prefix}.experts.up_proj" in keys
+        assert f"{prefix}.experts.down_proj" in keys
+        assert f"{prefix}.shared_expert.down_proj.weight" in keys
+        assert f"{prefix}.e_score_correction_bias" in keys
+        assert stack.layers[layer_idx].mlp.layer_idx == layer_idx
+    assert sum(key.endswith(".mlp.gate.weight") for key in keys) == 36
+
+
+def test_real_config_moe_parameter_count_matches_checkpoint():
+    tensors = json.loads(CHECKPOINT_SUMMARY.read_text())["tensors"]
+    checkpoint_elements = sum(
+        int(torch.tensor(shape).prod().item())
+        for name, shape in tensors.items()
+        if name.startswith(EXPERT_LAYER_PREFIX)
+    )
+    config = load_vla_config(
+        HF_CONFIG, num_layers=2, num_vision_layers=1
+    )
+    block = build_block(config)
+    module_elements = sum(parameter.numel() for parameter in block.parameters())
+
+    assert module_elements == checkpoint_elements
+    assert block.e_score_correction_bias.numel() == 32
+
+
+@pytest.mark.parametrize("scaling_factor", [4.0, 1.0])
+def test_router_scaling_with_checkpoint_expert_count(scaling_factor):
+    block = build_block(
+        tiny_config(
+            num_experts=32,
+            moe_top_k=4,
+            routed_scaling_factor=scaling_factor,
+        )
+    )
+    weights, selected, _ = block.route(torch.randn(3, 5, 16))
+
+    assert selected.shape == (15, 4)
+    assert torch.allclose(
+        weights.sum(dim=-1),
+        torch.full((15,), scaling_factor),
+        atol=1e-5,
+    )
+
+
+def test_norm_topk_prob_disabled_keeps_raw_scores():
+    block = build_block(
+        tiny_config(num_experts=32, moe_top_k=4, norm_topk_prob=False)
+    )
+    hidden = torch.randn(2, 4, 16)
+    weights, selected, router_logits = block.route(hidden)
+
+    scores = torch.sigmoid(router_logits)
+    expected = scores.gather(1, selected) * block.routed_scaling_factor
+    assert torch.allclose(weights, expected, atol=1e-6)
+    # Without renormalization every selected weight is one raw sigmoid score
+    # times the scaling factor, so each entry stays below the scaling factor
+    # and the row sum is not pinned to it.
+    assert torch.all(weights < block.routed_scaling_factor)
+    assert not torch.allclose(
+        weights.sum(dim=-1),
+        torch.full((weights.shape[0],), block.routed_scaling_factor),
+        atol=1e-3,
+    )
+
+
+def test_router_softmax_with_checkpoint_expert_count():
+    block = build_block(
+        tiny_config(num_experts=32, moe_top_k=4, router_activation="softmax")
+    )
+    hidden = torch.randn(2, 4, 16)
+    weights, selected, router_logits = block.route(hidden)
+
+    scores = F.softmax(router_logits, dim=-1)
+    expected_selected = torch.topk(scores, 4, dim=-1).indices
+    assert torch.equal(selected, expected_selected)
+    assert torch.allclose(
+        weights.sum(dim=-1), torch.full((8,), 4.0), atol=1e-5
+    )
+
+
+def test_forward_is_deterministic_and_finite():
+    block = build_block(tiny_config())
+    block.eval()
+    hidden = torch.randn(2, 3, 16)
+
+    with torch.no_grad():
+        first_output, first_logits = block(hidden)
+        second_output, second_logits = block(hidden)
+
+    assert torch.equal(first_output, second_output)
+    assert torch.equal(first_logits, second_logits)
+    assert torch.isfinite(first_output).all()
+    assert torch.isfinite(first_logits).all()
+
+
+def test_e_score_correction_bias_is_a_checkpoint_buffer():
+    block = build_block(tiny_config(num_experts=32, moe_top_k=4))
+    state_dict = block.state_dict()
+
+    assert "e_score_correction_bias" in state_dict
+    assert state_dict["e_score_correction_bias"].shape == (32,)
+    assert state_dict["e_score_correction_bias"].dtype == torch.float32
+
+
+def test_cpu_fallback_backward_reaches_routed_experts():
+    block = build_block(tiny_config(moe_implementation="fused"))
+    hidden = torch.randn(2, 4, 16, requires_grad=True)
+
+    output, _ = block(hidden)
+    output.pow(2).mean().backward()
+
+    for parameter in (
+        block.gate.weight,
+        block.experts.gate_proj,
+        block.experts.up_proj,
+        block.experts.down_proj,
+        block.shared_expert.gate_proj.weight,
+        block.shared_expert.up_proj.weight,
+        block.shared_expert.down_proj.weight,
+    ):
+        assert parameter.grad is not None

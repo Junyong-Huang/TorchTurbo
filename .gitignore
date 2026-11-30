@@ -47,6 +47,9 @@ htmlcov/
 *.log
 logs/
 
+# Generated verification reports and curves
+reports/
+
 # OS generated files
 **/.DS_Store
 Thumbs.db

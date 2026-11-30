@@ -69,7 +69,7 @@ seam; it returns the block for layers listed in `config.moe_layers`.
 
 ```text
 $ pytest tests/models/test_lingbot_vla_v2_6b_moe.py -x -q
-14 passed
+27 passed
 
 $ python tools/lingbot_vla_v2_6b/check_moe_routing.py \
     --config hf/lingbot-vla-v2-6b/config.json --layers 2 --device cpu \
@@ -96,3 +96,19 @@ implementations; CPU resolved the fused request to eager
 
 The reference path in `tools/lingbot_vla_v2_6b/_moe_reference.py` is written
 from the official code and does not import the TorchTurbo MoE module.
+
+## Test coverage
+
+- checkpoint shapes: every fused tensor key/shape of `layers.0.mlp` matches
+  the safetensors summary, and the module parameter count equals the
+  checkpoint element count for that layer;
+- 36-layer structure: every layer builds at the checkpoint prefix
+  `model.qwenvl_with_expert.qwen_expert.model.layers.{i}.mlp`, in order,
+  with the same six modules and the correction-bias buffer;
+- router: top-4 uniqueness/range, top-k selection on sigmoid and softmax with
+  the checkpoint's 32 experts, bias-only selection, `routed_scaling_factor`
+  of 4.0 and 1.0, `norm_topk_prob=False` keeps raw scores;
+- dispatch: module output/reference alignment, shared expert and optional
+  sigmoid gate, deterministic finite forward, backward through both the eager
+  and CPU-fallback blocks;
+- EP=1 layout and the reserved expert-dimension shard interface.

@@ -631,3 +631,92 @@ def test_forward_rejects_invalid_actions_mask(head):
             time=time,
             actions_mask=torch.zeros_like(valid_mask),
         )
+
+
+def _fresh_head() -> FlowMatchingActionHead:
+    torch.manual_seed(0)
+    fresh_config = _vla_config()
+    return FlowMatchingActionHead(
+        fresh_config, ActionHeadProjections.build(fresh_config)
+    )
+
+
+def _gradient_abs_sum(module: torch.nn.Module) -> float:
+    total = 0.0
+    for parameter in module.parameters():
+        if parameter.grad is None:
+            return 0.0
+        if not torch.isfinite(parameter.grad).all():
+            return float("nan")
+        total += parameter.grad.abs().sum().item()
+    return total
+
+
+ACTION_PROJECTIONS = (
+    "action_in_proj",
+    "action_out_proj",
+    "action_time_mlp_in",
+    "action_time_mlp_out",
+)
+
+
+def test_backward_populates_action_projection_gradients():
+    head = _fresh_head()
+    state, actions, noise, time = _head_inputs(head, batch_size=2)
+    out = head(state, actions, noise=noise, time=time)
+    assert out["loss"].requires_grad
+    out["loss"].backward()
+
+    for name in ACTION_PROJECTIONS:
+        total = _gradient_abs_sum(getattr(head.projections, name))
+        assert total > 0, f"{name} received no gradient"
+        assert torch.isfinite(torch.tensor(total))
+
+    # The state token is only attended by the action expert, which is not part
+    # of the projection-only loss path.
+    assert _gradient_abs_sum(head.projections.state_proj) == 0
+
+
+def test_state_projection_gradient_flows_through_expert_mix():
+    head = _fresh_head()
+    state, actions, noise, time = _head_inputs(head, batch_size=2)
+    out = head(state, actions, noise=noise, time=time)
+
+    # Stand-in for the action expert: action tokens receive the state token.
+    suffix = head.embed_suffix(state, out["noisy_actions"], time)
+    suffix_hidden_states = suffix.embs.clone()
+    suffix_hidden_states[:, 1:] = (
+        suffix_hidden_states[:, 1:] + suffix.embs[:, :1]
+    )
+    standin = head(
+        state,
+        actions,
+        noise=noise,
+        time=time,
+        hidden_states=suffix_hidden_states,
+    )
+    standin["loss"].backward()
+
+    total = _gradient_abs_sum(head.projections.state_proj)
+    assert total > 0
+    assert torch.isfinite(torch.tensor(total))
+
+
+def test_sgd_steps_reduce_the_flow_matching_loss():
+    head = _fresh_head()
+    state, actions, noise, time = _head_inputs(head, batch_size=4)
+    parameters = [
+        parameter
+        for name in ACTION_PROJECTIONS
+        for parameter in getattr(head.projections, name).parameters()
+    ]
+    optimizer = torch.optim.SGD(parameters, lr=0.01)
+
+    initial_loss = head(state, actions, noise=noise, time=time)["loss"].item()
+    for _ in range(5):
+        optimizer.zero_grad()
+        loss = head(state, actions, noise=noise, time=time)["loss"]
+        loss.backward()
+        optimizer.step()
+    final_loss = head(state, actions, noise=noise, time=time)["loss"].item()
+    assert final_loss < initial_loss

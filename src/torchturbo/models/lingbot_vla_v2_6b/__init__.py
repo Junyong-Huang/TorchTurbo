@@ -31,6 +31,10 @@ from .sft_data import (
     LingbotVLAV2SFTTemplate,
     SFT_OUTPUT_KEYS,
 )
+from .sft_loss import (
+    LingbotVLAV2SFTLoss,
+    language_cross_entropy,
+)
 from .moe import (
     EXPERT_PARALLEL_SHARD_DIMS,
     ExpertParallelLayout,
@@ -58,6 +62,7 @@ __all__ = [
     "LingbotVLAV2Config",
     "LingbotTokenMoe",
     "LingbotVLAV2SFTCollator",
+    "LingbotVLAV2SFTLoss",
     "LingbotVLAV2SFTTemplate",
     "MOE_BACKEND_EAGER",
     "MOE_BACKEND_FUSED",
@@ -77,6 +82,7 @@ __all__ = [
     "estimate_parameters",
     "estimate_training_memory",
     "is_token_moe_layer",
+    "language_cross_entropy",
     "load_vla_config",
     "resolve_moe_backend",
     "parse_capabilities",

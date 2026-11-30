@@ -18,8 +18,13 @@ import types
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 from torchturbo.models.lingbot_vla_v2_6b import lf_template, swift_template
+from torchturbo.models.lingbot_vla_v2_6b.action_head import (
+    ActionHeadProjections,
+    FlowMatchingActionHead,
+)
 from torchturbo.models.lingbot_vla_v2_6b.configuration_lingbot_vla_v2_6b import (
     LingbotVLAV2Config,
 )
@@ -30,6 +35,10 @@ from torchturbo.models.lingbot_vla_v2_6b.sft_data import (
     VISION_END_TOKEN,
     VISION_START_TOKEN,
     LingbotVLAV2SFTCollator,
+)
+from torchturbo.models.lingbot_vla_v2_6b.sft_loss import (
+    LingbotVLAV2SFTLoss,
+    language_cross_entropy,
 )
 
 TEXT_CONFIG = {
@@ -213,6 +222,14 @@ def collator(config, tokenizer) -> LingbotVLAV2SFTCollator:
         tokenizer,
         image_processor=TorchImageProcessor(),
         max_length=512,
+    )
+
+
+@pytest.fixture(scope="module")
+def action_head(config) -> FlowMatchingActionHead:
+    torch.manual_seed(0)
+    return FlowMatchingActionHead(
+        config, ActionHeadProjections.build(config)
     )
 
 
@@ -470,3 +487,159 @@ def test_swift_template_wiring_is_optional(monkeypatch):
     _install_fake_swift(monkeypatch, with_model=False)
 
     swift_template.register()
+
+
+def test_language_cross_entropy_counts_only_supervised_targets():
+    logits = torch.randn(2, 6, 32, requires_grad=True)
+    labels = torch.full((2, 6), IGNORE_INDEX)
+    labels[0, 2:] = torch.tensor([3, 4, 5, 6])
+    labels[1, 5] = 7
+
+    loss, count = language_cross_entropy(logits, labels)
+
+    shift_logits = logits[:, :-1].reshape(-1, 32)
+    shift_labels = labels[:, 1:].reshape(-1)
+    manual = F.cross_entropy(
+        shift_logits, shift_labels, ignore_index=IGNORE_INDEX
+    )
+    assert int(count) == 5
+    assert torch.allclose(loss, manual)
+
+
+def test_language_cross_entropy_all_masked_is_zero_and_differentiable():
+    logits = torch.randn(1, 5, 16, requires_grad=True)
+    labels = torch.full((1, 5), IGNORE_INDEX)
+
+    loss, count = language_cross_entropy(logits, labels)
+
+    assert int(count) == 0
+    assert loss.item() == 0.0
+    assert loss.requires_grad
+
+
+def test_language_cross_entropy_rejects_shape_mismatch():
+    with pytest.raises(ValueError, match="logits must be"):
+        language_cross_entropy(torch.randn(4, 8), torch.randn(4, 8))
+    with pytest.raises(ValueError, match="labels must be shaped"):
+        language_cross_entropy(torch.randn(1, 4, 8), torch.randn(1, 5))
+
+
+def test_combined_loss_adds_weighted_language_and_action_terms(
+    collator, action_head
+):
+    sample = _sample()
+    batch = collator([sample])
+    seq_len = batch["input_ids"].shape[1]
+    logits = torch.randn(1, seq_len, 128, requires_grad=True)
+    noise = torch.randn_like(batch["actions"])
+    time = torch.tensor([0.4])
+
+    head_output = action_head(
+        batch["state"],
+        batch["actions"],
+        noise=noise,
+        time=time,
+        actions_mask=batch["actions_mask"],
+    )
+    language_loss, language_count = language_cross_entropy(
+        logits, batch["labels"]
+    )
+    combiner = LingbotVLAV2SFTLoss(
+        action_head, language_loss_weight=2.0, action_loss_weight=0.5
+    )
+    output = combiner(
+        logits,
+        batch["labels"],
+        batch["state"],
+        batch["actions"],
+        batch["actions_mask"],
+        noise=noise,
+        time=time,
+    )
+
+    assert torch.allclose(output["language_loss"], language_loss)
+    assert torch.allclose(output["action_loss"], head_output["loss"])
+    assert torch.allclose(
+        output["loss"], 2.0 * language_loss + 0.5 * head_output["loss"]
+    )
+    assert int(output["metrics"]["language_token_count"]) == int(
+        language_count
+    )
+    assert int(output["metrics"]["action_element_count"]) == int(
+        batch["actions_mask"].sum()
+    )
+    assert torch.isfinite(output["loss"])
+
+
+def test_combined_loss_backpropagates_into_both_paths(collator, action_head):
+    batch = collator([_sample()])
+    seq_len = batch["input_ids"].shape[1]
+    logits = torch.randn(1, seq_len, 128, requires_grad=True)
+    projection_weights = {
+        "state_proj": action_head.projections.state_proj.weight,
+        "action_in_proj": action_head.projections.action_in_proj.weight,
+        "action_out_proj": action_head.projections.action_out_proj.weight,
+    }
+    for weight in projection_weights.values():
+        weight.grad = None
+
+    combiner = LingbotVLAV2SFTLoss(action_head)
+    output = combiner(
+        logits,
+        batch["labels"],
+        batch["state"],
+        batch["actions"],
+        batch["actions_mask"],
+    )
+    output["loss"].backward()
+
+    assert logits.grad is not None
+    assert torch.isfinite(logits.grad).all()
+    for name, weight in projection_weights.items():
+        assert weight.grad is not None, name
+        assert torch.isfinite(weight.grad).all(), name
+
+
+def test_action_only_batch_total_loss_is_the_action_term(
+    collator, action_head
+):
+    batch = collator([_sample(answer=None)])
+    seq_len = batch["input_ids"].shape[1]
+    logits = torch.randn(1, seq_len, 128, requires_grad=True)
+    noise = torch.randn_like(batch["actions"])
+    time = torch.tensor([0.6])
+    head_output = action_head(
+        batch["state"],
+        batch["actions"],
+        noise=noise,
+        time=time,
+        actions_mask=batch["actions_mask"],
+    )
+
+    combiner = LingbotVLAV2SFTLoss(
+        action_head, language_loss_weight=1.0, action_loss_weight=3.0
+    )
+    output = combiner(
+        logits,
+        batch["labels"],
+        batch["state"],
+        batch["actions"],
+        batch["actions_mask"],
+        noise=noise,
+        time=time,
+    )
+
+    assert output["language_loss"].item() == 0.0
+    assert int(output["metrics"]["language_token_count"]) == 0
+    assert torch.allclose(output["loss"], 3.0 * head_output["loss"])
+
+
+def test_sft_loss_rejects_invalid_weights(action_head):
+    with pytest.raises(ValueError, match="non-negative"):
+        LingbotVLAV2SFTLoss(action_head, language_loss_weight=-1.0)
+    with pytest.raises(ValueError, match="non-negative"):
+        LingbotVLAV2SFTLoss(action_head, action_loss_weight=-0.5)
+    with pytest.raises(ValueError, match="at least one"):
+        LingbotVLAV2SFTLoss(
+            action_head, language_loss_weight=0.0, action_loss_weight=0.0
+        )

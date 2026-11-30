@@ -287,3 +287,76 @@ def test_model_exposes_the_head_over_checkpoint_projections(model):
     state, actions, noise, time = _head_inputs(head, batch_size=1)
     out = head(state, actions, noise=noise, time=time)
     assert out["velocity"].shape == (1, head.chunk_size, head.max_action_dim)
+
+
+def test_forward_loss_matches_the_official_formula(head):
+    state, actions, noise, time = _head_inputs(head, batch_size=2)
+    out = head(state, actions, noise=noise, time=time)
+
+    expected = torch.nn.functional.mse_loss(
+        noise - actions, out["velocity"], reduction="none"
+    )[:, :, : head.action_dim]
+    expected_loss = expected.mean()
+    expected_batch_mean = expected.mean(dim=(1, 2))
+
+    assert out["loss"].shape == ()
+    assert out["loss"].requires_grad
+    assert torch.isfinite(out["loss"])
+    assert out["loss"].item() > 0
+    assert torch.allclose(out["loss"], expected_loss, atol=1e-6)
+
+    metrics = out["metrics"]
+    assert metrics["loss"].shape == ()
+    assert not metrics["loss"].requires_grad
+    assert metrics["batch_mean_loss"].shape == (2,)
+    assert not metrics["batch_mean_loss"].requires_grad
+    assert torch.allclose(metrics["loss"], expected_loss.detach())
+    assert torch.allclose(metrics["batch_mean_loss"], expected_batch_mean.detach())
+
+
+def test_forward_loss_ignores_padded_action_dimensions(head):
+    state, actions, noise, time = _head_inputs(head, batch_size=1)
+    # Fixed hidden states make the prediction independent of the action
+    # values, so only the supervised slice can move the loss.
+    hidden_states = torch.randn(1, head.chunk_size, head.expert_hidden_size)
+    baseline = head(
+        state, actions, noise=noise, time=time, hidden_states=hidden_states
+    )
+
+    padded_actions = actions.clone()
+    padded_actions[:, :, head.action_dim :] = 7.0
+    perturbed = head(
+        state, padded_actions, noise=noise, time=time, hidden_states=hidden_states
+    )
+    assert torch.equal(baseline["loss"], perturbed["loss"])
+
+    valid_actions = actions.clone()
+    valid_actions[:, :, : head.action_dim] += 1.0
+    changed = head(
+        state, valid_actions, noise=noise, time=time, hidden_states=hidden_states
+    )
+    assert not torch.equal(baseline["loss"], changed["loss"])
+
+
+def test_forward_supports_the_l1_flow_matching_objective():
+    l1_config = _vla_config(loss_type="L1_fm")
+    head = FlowMatchingActionHead(
+        l1_config, ActionHeadProjections.build(l1_config)
+    )
+    assert head.loss_type == "L1_fm"
+
+    state, actions, noise, time = _head_inputs(head, batch_size=2)
+    out = head(state, actions, noise=noise, time=time)
+    expected = torch.nn.functional.l1_loss(
+        noise - actions, out["velocity"], reduction="none"
+    )[:, :, : head.action_dim].mean()
+    assert torch.isfinite(out["loss"])
+    assert torch.allclose(out["loss"], expected, atol=1e-6)
+
+
+def test_head_rejects_unknown_loss_type():
+    bad_config = _vla_config(loss_type="mse")
+    with pytest.raises(ValueError, match="loss_type"):
+        FlowMatchingActionHead(
+            bad_config, ActionHeadProjections.build(bad_config)
+        )

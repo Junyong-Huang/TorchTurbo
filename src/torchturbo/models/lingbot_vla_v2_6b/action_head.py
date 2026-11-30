@@ -12,13 +12,13 @@ by a flow-matching head. The head has two halves:
 ``forward``
     Samples noise/time (unless supplied), builds the flow-matching
     interpolant, takes the action-expert hidden states over the suffix span,
-    projects the last ``chunk_size`` positions back to ``max_action_dim`` and
-    returns the action dictionary.
+    projects the last ``chunk_size`` positions back to ``max_action_dim``, and
+    returns the action dictionary with the flow-matching loss against the
+    ``noise - actions`` velocity target.
 
 Shapes mirror the checkpoint and the official implementation in
 ``lingbotvla/models/vla/lingbot_vla/modeling_lingbot_vla_v2.py``
-(``FlowMatchingV2.embed_suffix`` / ``FlowMatchingV2.forward`` and
-``LingbotVlaV2Policy.forward``):
+(``FlowMatchingV2.forward`` and ``LingbotVlaV2Policy.forward``):
 
 * state: ``[batch, max_state_dim]`` (55 for the released checkpoint).
 * action chunk: ``[batch, chunk_size, max_action_dim]`` (50 x 55).
@@ -50,6 +50,10 @@ TIME_EMBEDDING_MAX_PERIOD = 4.0
 TIME_BETA_ALPHA = 1.5
 TIME_BETA_BETA = 1.0
 TIME_EPSILON = 0.001
+
+# Flow-matching objectives accepted by the official policy: MSE (``fm``) and
+# L1 (``L1_fm``).
+FLOW_MATCHING_LOSS_TYPES = ("fm", "L1_fm")
 
 
 def sample_beta(alpha: float, beta: float, batch_size: int, device: Any) -> Tensor:
@@ -182,13 +186,20 @@ class FlowMatchingActionHead:
     of registering new parameters, so the checkpoint paths stay
     ``model.state_proj`` and friends.
 
+    The loss is the official ``FlowMatchingV2`` objective: the velocity target
+    is ``noise - actions``, the prediction is ``action_out_proj`` applied to
+    the action-token outputs, and only the leading ``action_dim`` action
+    dimensions are averaged. Auxiliary MoE / distillation terms are owned by
+    their own modules, not by this head.
+
     Args:
         config: VLA config with the action widths and flow-matching knobs.
         projections: Projection modules built by
             :meth:`ActionHeadProjections.build`.
 
     Raises:
-        ValueError: If the projection widths do not match the config.
+        ValueError: If the projection widths do not match the config, or if
+            ``loss_type`` is not a supported flow-matching objective.
     """
 
     def __init__(
@@ -199,6 +210,11 @@ class FlowMatchingActionHead:
         self.config = config
         self.projections = projections
         self._validate_projection_shapes()
+        if config.loss_type not in FLOW_MATCHING_LOSS_TYPES:
+            raise ValueError(
+                f"unsupported loss_type {config.loss_type!r}; expected one of "
+                f"{FLOW_MATCHING_LOSS_TYPES}"
+            )
 
     @property
     def chunk_size(self) -> int:
@@ -219,6 +235,10 @@ class FlowMatchingActionHead:
     @property
     def expert_hidden_size(self) -> int:
         return self.config.expert_hidden_size
+
+    @property
+    def loss_type(self) -> str:
+        return self.config.loss_type
 
     def __call__(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
         """Alias of :meth:`forward` so the head is used like a module."""
@@ -336,6 +356,11 @@ class FlowMatchingActionHead:
               ``[batch, chunk, max_action_dim]``.
             * ``time``: flow-matching time ``[batch]``.
             * ``noise``: flow-matching noise ``[batch, chunk, max_action_dim]``.
+            * ``loss``: mean flow-matching loss over the leading
+              ``action_dim`` dimensions, a differentiable scalar.
+            * ``metrics``: detached auxiliary values for logging:
+              ``loss`` (scalar copy) and ``batch_mean_loss``
+              (``[batch]`` per-sample means).
 
         Raises:
             ValueError: If any input has an incompatible shape.
@@ -386,13 +411,36 @@ class FlowMatchingActionHead:
         action_hidden_states = suffix_hidden_states[:, -self.chunk_size :]
         velocity = self.projections.action_out_proj(action_hidden_states)
 
+        # Official flow-matching target: the velocity field that transports the
+        # noise to the ground-truth action chunk.
+        velocity_target = noise - actions
+        elementwise_loss = self._elementwise_loss(velocity, velocity_target)
+        # Padded action dimensions carry no supervision; the official policy
+        # averages only the leading ``action_dim`` dimensions when no joint mask
+        # is supplied.
+        elementwise_loss = elementwise_loss[:, :, : self.action_dim]
+        batch_mean_loss = elementwise_loss.mean(dim=(1, 2))
+        loss = elementwise_loss.mean()
+
         return {
             "actions": velocity[:, :, : self.action_dim],
             "velocity": velocity,
             "noisy_actions": noisy_actions,
             "time": time,
             "noise": noise,
+            "loss": loss,
+            "metrics": {
+                "loss": loss.detach(),
+                "batch_mean_loss": batch_mean_loss.detach(),
+            },
         }
+
+    def _elementwise_loss(
+        self, velocity: Tensor, velocity_target: Tensor
+    ) -> Tensor:
+        if self.loss_type == "fm":
+            return F.mse_loss(velocity_target, velocity, reduction="none")
+        return F.l1_loss(velocity_target, velocity, reduction="none")
 
     def _validate_projection_shapes(self) -> None:
         hidden_size = self.expert_hidden_size
@@ -455,6 +503,7 @@ class FlowMatchingActionHead:
 
 __all__ = [
     "ActionHeadProjections",
+    "FLOW_MATCHING_LOSS_TYPES",
     "FlowMatchingActionHead",
     "SuffixEmbeddings",
     "TIME_EMBEDDING_MAX_PERIOD",

@@ -16,8 +16,10 @@ The action expert is not part of this slice: the check feeds the suffix
 embeddings (the input the expert consumes) as the projection input, so the
 head is validated independently of the token-MoE stack.
 
-The loss and gradient checks are added by their own shards; passing their
-flags before that is reported as a failure instead of a silent pass.
+``--check-loss-finite`` additionally verifies the flow-matching loss against
+the official ``mse(noise - actions, velocity)[:, :, :action_dim].mean()``
+formula. The gradient check is added by its own shard; passing its flag before
+that is reported as a failure instead of a silent pass.
 """
 
 from __future__ import annotations
@@ -188,9 +190,32 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("FAIL: the head does not consume the last chunk positions")
 
     if args.check_loss_finite:
-        raise SystemExit(
-            "FAIL: --check-loss-finite belongs to the flow-matching loss shard"
-        )
+        expected_loss = torch.nn.functional.mse_loss(
+            noise - actions, out["velocity"], reduction="none"
+        )[:, :, : head.action_dim].mean()
+        if not torch.isfinite(out["loss"]):
+            raise SystemExit(f"FAIL: loss is not finite: {out['loss'].item()}")
+        if out["loss"].item() <= 0:
+            raise SystemExit(
+                f"FAIL: loss must be positive for random actions, got "
+                f"{out['loss'].item()}"
+            )
+        if not torch.allclose(out["loss"], expected_loss, atol=1e-6):
+            raise SystemExit(
+                f"FAIL: loss {out['loss'].item():.6f} != official formula "
+                f"{expected_loss.item():.6f}"
+            )
+        metrics = out["metrics"]
+        if metrics["loss"].shape != () or not torch.isfinite(metrics["loss"]):
+            raise SystemExit("FAIL: metrics['loss'] must be a finite scalar")
+        if tuple(metrics["batch_mean_loss"].shape) != (args.batch_size,):
+            raise SystemExit(
+                "FAIL: metrics['batch_mean_loss'] shape "
+                f"{tuple(metrics['batch_mean_loss'].shape)} != "
+                f"{(args.batch_size,)}"
+            )
+        if not torch.isfinite(metrics["batch_mean_loss"]).all():
+            raise SystemExit("FAIL: batch_mean_loss contains non-finite values")
     if args.check_grad:
         raise SystemExit(
             "FAIL: --check-grad belongs to the gradient smoke-test shard"
@@ -206,6 +231,14 @@ def main(argv: list[str] | None = None) -> int:
     print(f"actions_shape={tuple(out['actions'].shape)}")
     print(f"velocity_shape={tuple(out['velocity'].shape)}")
     print(f"velocity_abs_max={out['velocity'].abs().max().item():.6f}")
+    if args.check_loss_finite:
+        print(f"loss={out['loss'].item():.6f}")
+        print(f"loss_type={head.loss_type}")
+        print(
+            "batch_mean_loss="
+            f"{[round(v, 6) for v in out['metrics']['batch_mean_loss'].tolist()]}"
+        )
+        print("PASS: flow-matching loss is finite and matches the official formula")
     print("PASS: flow-matching action head shapes are wired")
     return 0
 

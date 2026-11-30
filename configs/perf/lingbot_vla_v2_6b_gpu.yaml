@@ -1,0 +1,39 @@
+# GPU performance profile for LingBot-VLA-V2 6B.
+#
+# The baseline is the reference topology from the adaptation brief: FSDP2
+# shard degree 16, bf16, activation checkpointing, torch.compile and a
+# 2048-token row. The search grid explores the shard degree and the two
+# memory/latency switches around that baseline.
+#
+# Sequence parallelism stays off: 2048 tokens are far below the threshold
+# where Ulysses/CP pays for its per-layer collective. Expert parallelism stays
+# at 1 because the fused expert split is reserved for a later adaptation.
+#
+# This profile only needs the checkpoint config (config.json plus
+# backbone_config.json); the 28 GB weights are never downloaded.
+
+model:
+  key: lingbot_vla_v2_6b
+  config_path: hf/lingbot-vla-v2-6b
+  batch_size: 1
+  # null keeps the checkpoint depth (36 text layers).
+  num_layers: null
+  action_dim: 8
+
+workload:
+  seq_len: 2048
+  dtype: bfloat16
+  activation_checkpointing: true
+  use_compile: true
+
+topology:
+  world_size: 16
+  fsdp2_shard_degree: 16
+  ep_size: 1
+  sp_size: 1
+
+search:
+  world_size: 16
+  shard_degrees: [1, 2, 4, 8, 16]
+  activation_checkpointing: [false, true]
+  use_compile: [false, true]

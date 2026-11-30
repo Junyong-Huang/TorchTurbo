@@ -29,6 +29,7 @@ from .moe import (
     SharedExpertMLP,
     build_action_expert_mlp,
     is_token_moe_layer,
+    resolve_moe_backend,
 )
 
 __all__ = [
@@ -55,5 +56,6 @@ __all__ = [
     "build_action_expert_mlp",
     "is_token_moe_layer",
     "load_vla_config",
+    "resolve_moe_backend",
     "parse_capabilities",
 ]

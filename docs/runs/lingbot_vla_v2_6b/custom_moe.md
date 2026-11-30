@@ -52,10 +52,15 @@ seam; it returns the block for layers listed in `config.moe_layers`.
 ## Backend policy
 
 - Checkpoint/canonical storage is the fused 3D expert tensor layout.
-- The current CPU path computes the routed experts with the reference grouped
+- The checkpoint config requests `moe_implementation="fused"`.
+- `resolve_moe_backend(requested, device)` owns the policy: a fused request on
+  CPU falls back to `eager`; a fused request on a CUDA device is kept.
+- The eager backend computes the routed experts with the reference grouped
   dispatch (`FusedRoutedExperts.expert_mlp` over selected tokens), which is
   equivalent to the official eager and fused formulations.
-- The fused group-GEMM kernel is reserved for the GPU L3/L4 path.
+- The fused group-GEMM kernel itself is reserved for the GPU L3/L4 path;
+  `_fused_expert_forward` raises `NotImplementedError` until that kernel lands
+  instead of silently running a fake fused path.
 - `ExpertParallelLayout` records EP=1 and reserves `Shard(0)` on
   `experts.gate_proj/up_proj/down_proj`; `shard_experts(ep_size>1, ...)`
   raises `NotImplementedError`.
@@ -76,6 +81,17 @@ device=cpu layers=2 topk=4 num_experts=32 routed_scaling_factor=4.0 ...
   output_vs_reference=PASS max_abs_diff=3.874e-07 atol=1.0e-05
 PASS: token-MoE routing, expert shapes, routed scaling and output match the
 reference MoE implementation
+
+$ python tools/lingbot_vla_v2_6b/align_moe_logits.py \
+    --config hf/lingbot-vla-v2-6b/config.json --layers 2 --device cpu \
+    --atol 2e-3 --seed 0
+config=... implementation=fused atol=2.0e-03 seed=0
+layer=0 requested=fused active=eager tokens=16 reference_abs_max=7.099979e-01 \
+  max_abs_diff=2.757e-07 grouped_abs_diff=0.000e+00 ...
+layer=1 requested=fused active=eager tokens=16 reference_abs_max=8.504437e-01 \
+  max_abs_diff=3.576e-07 grouped_abs_diff=0.000e+00 ...
+PASS: token-MoE logits match the official eager and grouped reference
+implementations; CPU resolved the fused request to eager
 ```
 
 The reference path in `tools/lingbot_vla_v2_6b/_moe_reference.py` is written

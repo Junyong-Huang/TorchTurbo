@@ -15,9 +15,12 @@ its dense MLP with :class:`LingbotTokenMoe`. The block mirrors the official
   the checkpoint names ``mlp.experts.{gate,up,down}_proj``;
 * the shared expert always runs and optionally applies a sigmoid gate.
 
-The fused group-GEMM kernel is a GPU-only path (L3/L4). At EP=1 this module
-computes the routed experts with the reference implementation, which is the
-CPU fallback. :class:`ExpertParallelLayout` reserves the expert-dimension shard
+The checkpoint config requests ``moe_implementation="fused"``, but the fused
+group-GEMM kernel is a GPU-only path (L3/L4). On CPU the block resolves the
+backend to ``eager`` and computes the routed experts with the reference
+grouped dispatch; on a GPU the fused request is kept and the kernel placeholder
+fails loudly until the L3/L4 kernel lands. :func:`resolve_moe_backend` owns that
+policy. :class:`ExpertParallelLayout` reserves the expert-dimension shard
 interface for a future EP>1 plan.
 """
 
@@ -28,6 +31,7 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F
 from torch import nn
+
 from .configuration_lingbot_vla_v2_6b import LingbotVLAV2Config
 
 MOE_BACKEND_EAGER = "eager"
@@ -41,6 +45,33 @@ EXPERT_PARALLEL_SHARD_DIMS: dict[str, int] = {
     "up_proj": 0,
     "down_proj": 0,
 }
+
+
+def resolve_moe_backend(requested: str, device: torch.device) -> str:
+    """Resolve the expert backend for ``device``.
+
+    The fused group-GEMM kernel only exists for the CUDA GPU L3/L4 path. A
+    non-CUDA device has no kernel, so a fused request falls back to the eager
+    reference implementation instead of failing or running a fake fused path.
+
+    Args:
+        requested: ``eager`` or ``fused`` from the checkpoint config.
+        device: Device the block will run on.
+
+    Returns:
+        The backend that computes the routed experts.
+
+    Raises:
+        ValueError: If ``requested`` is not a supported backend.
+    """
+    if requested not in SUPPORTED_MOE_BACKENDS:
+        raise ValueError(
+            f"moe_implementation must be one of {SUPPORTED_MOE_BACKENDS}, "
+            f"got {requested!r}"
+        )
+    if requested == MOE_BACKEND_FUSED and device.type != "cuda":
+        return MOE_BACKEND_EAGER
+    return requested
 
 
 @dataclass(frozen=True)
@@ -261,6 +292,18 @@ class LingbotTokenMoe(nn.Module):
         """Global indices of the routed experts held by this rank."""
         return self.expert_parallel.local_expert_indices
 
+    def backend_for(self, device: torch.device) -> str:
+        """Return the expert backend this block resolves to on ``device``.
+
+        Args:
+            device: Device the block will run on.
+
+        Returns:
+            ``eager`` on CPU (the fused request falls back) or the requested
+            backend on a CUDA device.
+        """
+        return resolve_moe_backend(self.moe_implementation, device)
+
     def shard_experts(self, ep_size: int, ep_rank: int) -> ExpertParallelLayout:
         """Reserve the expert-dimension shard interface.
 
@@ -359,6 +402,23 @@ class LingbotTokenMoe(nn.Module):
             )
         return final_hidden_states
 
+    def _fused_expert_forward(
+        self,
+        hidden_flat: torch.Tensor,
+        routing_weights: torch.Tensor,
+        selected_experts: torch.Tensor,
+    ) -> torch.Tensor:
+        """Placeholder for the GPU fused group-GEMM path.
+
+        Raises:
+            NotImplementedError: Always; the fused kernel is reserved for the
+                GPU L3/L4 adaptation.
+        """
+        raise NotImplementedError(
+            "The fused token-MoE group-GEMM kernel is reserved for the GPU "
+            "L3/L4 path; CPU runs the eager reference fallback."
+        )
+
     def forward(
         self, hidden_states: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
@@ -375,9 +435,14 @@ class LingbotTokenMoe(nn.Module):
         routing_weights, selected_experts, router_logits = self.route(hidden_states)
         hidden_flat = hidden_states.reshape(-1, hidden_size)
 
-        final_hidden_states = self._reference_expert_forward(
-            hidden_flat, routing_weights, selected_experts
-        )
+        if self.backend_for(hidden_states.device) == MOE_BACKEND_FUSED:
+            final_hidden_states = self._fused_expert_forward(
+                hidden_flat, routing_weights, selected_experts
+            )
+        else:
+            final_hidden_states = self._reference_expert_forward(
+                hidden_flat, routing_weights, selected_experts
+            )
         shared_output = self.shared_expert(hidden_flat)
         if self.shared_expert_gate is not None:
             shared_output = torch.sigmoid(
@@ -433,4 +498,5 @@ __all__ = [
     "SharedExpertMLP",
     "build_action_expert_mlp",
     "is_token_moe_layer",
+    "resolve_moe_backend",
 ]

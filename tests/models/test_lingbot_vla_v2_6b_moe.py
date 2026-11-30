@@ -24,10 +24,13 @@ from torchturbo.models.lingbot_vla_v2_6b.model import (
 )
 from torchturbo.models.lingbot_vla_v2_6b.moe import (
     EXPERT_PARALLEL_SHARD_DIMS,
+    MOE_BACKEND_EAGER,
+    MOE_BACKEND_FUSED,
     ExpertParallelLayout,
     LingbotTokenMoe,
     build_action_expert_mlp,
     is_token_moe_layer,
+    resolve_moe_backend,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -338,3 +341,41 @@ def test_model_exposes_action_expert_moe_factory():
     assert isinstance(block, LingbotTokenMoe)
     assert block.layer_idx == 0
     assert block.num_experts == 4
+
+
+def test_resolve_moe_backend_falls_back_on_cpu():
+    cpu = torch.device("cpu")
+    cuda = torch.device("cuda")
+
+    assert resolve_moe_backend(MOE_BACKEND_EAGER, cpu) == MOE_BACKEND_EAGER
+    assert resolve_moe_backend(MOE_BACKEND_FUSED, cpu) == MOE_BACKEND_EAGER
+    assert resolve_moe_backend(MOE_BACKEND_FUSED, cuda) == MOE_BACKEND_FUSED
+    assert resolve_moe_backend(MOE_BACKEND_EAGER, cuda) == MOE_BACKEND_EAGER
+    with pytest.raises(ValueError, match="moe_implementation"):
+        resolve_moe_backend("marlin", cpu)
+
+
+def test_cpu_fused_request_uses_reference_backend():
+    fused_config = tiny_config(moe_implementation="fused")
+    block = build_block(fused_config)
+    eager_block = build_block(tiny_config(moe_implementation="eager"))
+    hidden = torch.randn(2, 4, 16)
+
+    assert block.moe_implementation == MOE_BACKEND_FUSED
+    assert block.backend_for(torch.device("cpu")) == MOE_BACKEND_EAGER
+
+    fused_output, fused_logits = block(hidden)
+    eager_output, eager_logits = eager_block(hidden)
+    assert torch.allclose(fused_output, eager_output, atol=1e-7)
+    assert torch.allclose(fused_logits, eager_logits, atol=1e-7)
+    assert torch.allclose(fused_output, reference_forward(block, hidden), atol=1e-6)
+
+
+def test_fused_group_gemm_path_is_reserved_for_gpu():
+    block = build_block(tiny_config(moe_implementation="fused"))
+    hidden = torch.randn(1, 3, 16)
+    weights, selected, _ = block.route(hidden)
+    with pytest.raises(NotImplementedError, match="GPU L3/L4"):
+        block._fused_expert_forward(
+            hidden.reshape(-1, 16), weights, selected
+        )

@@ -39,6 +39,7 @@ from ..base import TurboVLMModel
 from ..modules.attention.ulysses import SequenceParallelInputSlicingSpec
 from ..registry import register_model
 from .configuration_lingbot_vla_v2_6b import LingbotVLAV2Config
+from .moe import build_action_expert_mlp
 
 BACKBONE_PREFIX = "model.qwenvl_with_expert.qwenvl.model"
 VISION_PREFIX = f"{BACKBONE_PREFIX}.visual"
@@ -85,6 +86,7 @@ class LingbotVLAV2Model(nn.Module):
 
     def __init__(self, config: LingbotVLAV2Config) -> None:
         super().__init__()
+        self.config = config
         self.qwenvl_with_expert = QwenVLWithExpert(config)
         self.state_proj = nn.Linear(config.max_state_dim, config.expert_hidden_size)
         self.action_in_proj = nn.Linear(
@@ -111,6 +113,21 @@ class LingbotVLAV2Model(nn.Module):
         ):
             module = self.get_submodule(name)
             yield from module.named_parameters(prefix=f"model.{name}")
+
+    def build_action_expert_mlp(self, layer_idx: int) -> nn.Module:
+        """Build the MLP of action-expert layer ``layer_idx``.
+
+        The action-expert stack uses this factory so layers listed in
+        ``config.moe_layers`` get the token-MoE block at the checkpoint path
+        ``...qwen_expert.model.layers.{idx}.mlp``.
+
+        Args:
+            layer_idx: Action-expert layer index.
+
+        Returns:
+            The token-MoE block for the layer.
+        """
+        return build_action_expert_mlp(self.config, layer_idx)
 
 
 @register_model(

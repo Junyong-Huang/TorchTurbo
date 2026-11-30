@@ -1,0 +1,82 @@
+# LingBot-VLA-V2 6B token-MoE action expert
+
+Scope: the 36-layer token-MoE action expert of `robbyant/lingbot-vla-v2-6b`
+(the Qwen3-VL backbone stays dense). The CPU acceptance path truncates the
+expert stack and never downloads the 28 GB checkpoint.
+
+## Official reference
+
+The block is transcribed from the official repository
+`https://github.com/Robbyant/lingbot-vla-v2` at commit
+`be969b8fd117fb70550c5d4bf4bc328211b5b1b6`:
+
+- `lingbotvla/models/vla/lingbot_vla/qwen2_action_expert.py` --
+  `Qwen2TokenMoeBlock`, `Qwen2FusedExperts`;
+- `lingbotvla/distributed/moe/moe_layer.py` and `moe_utils.py` -- the fused
+  group-GEMM dispatch and token permutation;
+- `lingbotvla/models/vla/lingbot_vla/modeling_lingbot_vla_v2.py` --
+  `_install_moe_blocks`, which replaces `qwen_expert.model.layers[i].mlp` on
+  every layer in `token_moe_layers` and hard-codes `norm_topk_prob=True`.
+
+## Module tree and checkpoint names
+
+`LingbotTokenMoe` replaces the action-expert MLP of a MoE layer, so the
+checkpoint keys are preserved:
+
+| Key suffix | Shape |
+| --- | --- |
+| `mlp.gate.weight` | `[32, 768]` |
+| `mlp.experts.gate_proj` | `[32, 512, 768]` |
+| `mlp.experts.up_proj` | `[32, 512, 768]` |
+| `mlp.experts.down_proj` | `[32, 768, 512]` |
+| `mlp.shared_expert.gate_proj.weight` | `[704, 768]` |
+| `mlp.shared_expert.up_proj.weight` | `[704, 768]` |
+| `mlp.shared_expert.down_proj.weight` | `[768, 704]` |
+| `mlp.e_score_correction_bias` | `[32]` |
+
+`LingbotVLAV2Model.build_action_expert_mlp(layer_idx)` is the replacement
+seam; it returns the block for layers listed in `config.moe_layers`.
+
+## Router
+
+1. Router logits are computed in fp32: `F.linear(x.float(), gate.weight.float())`.
+2. `sigmoid` or `softmax` activation; the run config uses `sigmoid`.
+3. `e_score_correction_bias` is added for top-k selection only. The run
+   config sets `bias_update_speed=0`, so the buffer is not updated here.
+4. Top-4 experts per token.
+5. Selected weights come from the unbiased scores, are renormalized
+   (`norm_topk_prob=True`) and multiplied by `routed_scaling_factor=4.0`.
+6. The shared expert (704 wide, no gate for this run config) is added to
+   every token.
+
+## Backend policy
+
+- Checkpoint/canonical storage is the fused 3D expert tensor layout.
+- The current CPU path computes the routed experts with the reference grouped
+  dispatch (`FusedRoutedExperts.expert_mlp` over selected tokens), which is
+  equivalent to the official eager and fused formulations.
+- The fused group-GEMM kernel is reserved for the GPU L3/L4 path.
+- `ExpertParallelLayout` records EP=1 and reserves `Shard(0)` on
+  `experts.gate_proj/up_proj/down_proj`; `shard_experts(ep_size>1, ...)`
+  raises `NotImplementedError`.
+
+## Verification
+
+```text
+$ pytest tests/models/test_lingbot_vla_v2_6b_moe.py -x -q
+14 passed
+
+$ python tools/lingbot_vla_v2_6b/check_moe_routing.py \
+    --config hf/lingbot-vla-v2-6b/config.json --layers 2 --device cpu \
+    --topk 4 --num-experts 32 --routed-scaling-factor 4.0 --activation sigmoid
+device=cpu layers=2 topk=4 num_experts=32 routed_scaling_factor=4.0 ...
+  expert_weight_shapes=PASS
+  topk_selection=PASS
+  routed_scaling=PASS weight_sum=4.000000 expected=4.0
+  output_vs_reference=PASS max_abs_diff=3.874e-07 atol=1.0e-05
+PASS: token-MoE routing, expert shapes, routed scaling and output match the
+reference MoE implementation
+```
+
+The reference path in `tools/lingbot_vla_v2_6b/_moe_reference.py` is written
+from the official code and does not import the TorchTurbo MoE module.

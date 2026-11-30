@@ -18,8 +18,9 @@ head is validated independently of the token-MoE stack.
 
 ``--check-loss-finite`` additionally verifies the flow-matching loss against
 the official ``mse(noise - actions, velocity)[:, :, :action_dim].mean()``
-formula. The gradient check is added by its own shard; passing its flag before
-that is reported as a failure instead of a silent pass.
+formula. ``--check-grad`` backpropagates the loss, verifies every projection
+receives a finite nonzero gradient, and smokes a few SGD steps to confirm the
+loss decreases.
 """
 
 from __future__ import annotations
@@ -44,6 +45,17 @@ from torchturbo.models.lingbot_vla_v2_6b.configuration_lingbot_vla_v2_6b import 
 )
 
 DTYPES = {"fp32": torch.float32, "bf16": torch.bfloat16}
+# Projections on the direct loss path of the head. ``state_proj`` only reaches
+# the loss through the action expert (the state token is attended by the action
+# tokens), so it is smoked separately.
+ACTION_PROJECTION_NAMES = (
+    "action_in_proj",
+    "action_out_proj",
+    "action_time_mlp_in",
+    "action_time_mlp_out",
+)
+GRADIENT_SMOKE_STEPS = 5
+GRADIENT_SMOKE_LR = 0.01
 
 
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
@@ -121,6 +133,24 @@ def _build_head(
     ):
         module.to(device=device, dtype=dtype)
     return FlowMatchingActionHead(config, projections)
+
+
+def _gradient_abs_sum(
+    head: FlowMatchingActionHead, name: str, *, expert_standin: bool = False
+) -> float:
+    """Return the absolute gradient sum of one projection, failing on misuse."""
+    total = 0.0
+    for parameter in getattr(head.projections, name).parameters():
+        gradient = parameter.grad
+        if gradient is None:
+            label = " (expert mix stand-in)" if expert_standin else ""
+            raise SystemExit(f"FAIL: {name} received no gradient{label}")
+        if not torch.isfinite(gradient).all():
+            raise SystemExit(f"FAIL: {name} gradient is not finite")
+        total += gradient.abs().sum().item()
+    if total == 0.0:
+        raise SystemExit(f"FAIL: {name} gradient is all zeros")
+    return total
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -217,9 +247,58 @@ def main(argv: list[str] | None = None) -> int:
         if not torch.isfinite(metrics["batch_mean_loss"]).all():
             raise SystemExit("FAIL: batch_mean_loss contains non-finite values")
     if args.check_grad:
-        raise SystemExit(
-            "FAIL: --check-grad belongs to the gradient smoke-test shard"
+        projection_parameters = [
+            parameter
+            for module_name in ACTION_PROJECTION_NAMES
+            for parameter in getattr(head.projections, module_name).parameters()
+        ]
+        state_parameters = list(head.projections.state_proj.parameters())
+        if not out["loss"].requires_grad:
+            raise SystemExit("FAIL: loss does not require gradients")
+        out["loss"].backward()
+        gradient_norms = {
+            name: _gradient_abs_sum(head, name) for name in ACTION_PROJECTION_NAMES
+        }
+
+        # The state token is attended by the action tokens inside the action
+        # expert, which is not part of this slice. Mix the suffix embeddings to
+        # smoke the state_proj gradient wiring in the meantime.
+        for parameter in projection_parameters + state_parameters:
+            parameter.grad = None
+        suffix = head.embed_suffix(state, out["noisy_actions"], time)
+        expert_standin = suffix.embs.clone()
+        expert_standin[:, 1:] = expert_standin[:, 1:] + suffix.embs[:, :1]
+        standin = head(
+            state,
+            actions,
+            noise=noise,
+            time=time,
+            hidden_states=expert_standin,
         )
+        standin["loss"].backward()
+        gradient_norms["state_proj"] = _gradient_abs_sum(
+            head, "state_proj", expert_standin=True
+        )
+
+        # Numeric smoke: a few SGD steps on the same deterministic batch must
+        # reduce the flow-matching loss.
+        for parameter in projection_parameters + state_parameters:
+            parameter.grad = None
+        optimizer = torch.optim.SGD(projection_parameters, lr=GRADIENT_SMOKE_LR)
+        initial_loss = out["loss"].item()
+        for _ in range(GRADIENT_SMOKE_STEPS):
+            optimizer.zero_grad()
+            step_loss = head(state, actions, noise=noise, time=time)["loss"]
+            step_loss.backward()
+            optimizer.step()
+        final_loss = head(state, actions, noise=noise, time=time)["loss"].item()
+        if not final_loss < initial_loss:
+            raise SystemExit(
+                f"FAIL: {GRADIENT_SMOKE_STEPS} SGD steps did not reduce the "
+                f"loss ({initial_loss:.6f} -> {final_loss:.6f})"
+            )
+        for parameter in projection_parameters + state_parameters:
+            parameter.grad = None
 
     print(
         f"batch={args.batch_size} chunk_size={head.chunk_size} "
@@ -239,6 +318,16 @@ def main(argv: list[str] | None = None) -> int:
             f"{[round(v, 6) for v in out['metrics']['batch_mean_loss'].tolist()]}"
         )
         print("PASS: flow-matching loss is finite and matches the official formula")
+    if args.check_grad:
+        print(
+            "gradient_abs_sum="
+            f"{{{', '.join(f'{k}: {v:.4f}' for k, v in gradient_norms.items())}}}"
+        )
+        print(
+            f"sgd_{GRADIENT_SMOKE_STEPS}_steps_loss={initial_loss:.6f}->"
+            f"{final_loss:.6f}"
+        )
+        print("PASS: action-head projections receive finite nonzero gradients")
     print("PASS: flow-matching action head shapes are wired")
     return 0
 

@@ -3,7 +3,8 @@
 Scope: the GPU reference topology, the parallel-degree search grid, and the
 benchmark entry point used to establish the step-time baseline on a GPU
 cluster. The CPU acceptance path (truncated 2-layer fp32) is documented in the
-SFT smoke config; this page covers the L3 topology only.
+SFT smoke config; this page covers the L3 topology only. MFU, the profiler
+window and the ranking report are documented in `perf_profiling.md`.
 
 The 28 GB checkpoint is never downloaded. The benchmark builds the model from
 `hf/lingbot-vla-v2-6b/config.json` plus `backbone_config.json` with random
@@ -71,6 +72,12 @@ the step. Per-step times are reduced with a max all-reduce so the report shows
 the slowest rank. The report records the timing distribution, tokens per
 second, the loss endpoints and the environment.
 
+After the timed steps the harness profiles a short window (two steps by
+default) and writes a chrome trace next to the report. Profiling is on by
+default; `--no-profile` skips it, `--profile-steps` changes the window,
+`--trace` changes the trace path and `--peak-tflops` overrides the device peak
+used for MFU. See `perf_profiling.md` for the metric definitions.
+
 `--dry-run` validates flags and prints the resolved plan without building the
 model, for example:
 
@@ -96,8 +103,10 @@ PYTHON=python bash scripts/bench/lingbot_vla_v2_6b.sh \
   chunk). No media tensors are fed, so the vision tower is built but not
   executed. The step still exercises the full vocabulary matmul, the flow
   matching head and the backward pass.
-- Throughput is reported as tokens per second. MFU needs the per-device peak
-  FLOPs of the target cluster and is added with the profiling report.
+- Throughput is reported as tokens per second. MFU uses a 6*N*T
+  dense-equivalent estimate and the peak table (or `--peak-tflops`); the
+  profiler reports the collective share of device time. Both are defined in
+  `perf_profiling.md`.
 
 ## Local CPU check
 
@@ -107,8 +116,11 @@ is validated without a GPU:
 ```bash
 python tools/lingbot_vla_v2_6b/bench.py \
     --report /tmp/lingbot_cpu_bench.json --seq-len 32 --fsdp-shard 1 \
-    --dtype float32 --layers 1 --warmup-steps 0 --measure-steps 1 --device cpu
+    --dtype float32 --layers 1 --warmup-steps 0 --measure-steps 1 \
+    --device cpu --no-profile
 ```
 
 On the laptop CPU this writes a complete report with one measured step. The
-result is a harness check, not a performance number.
+result is a harness check, not a performance number. Drop `--no-profile` to
+exercise the profiler path as well; CPU device time is zero by definition, but
+the trace and the summary are still written.

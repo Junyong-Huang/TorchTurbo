@@ -28,6 +28,11 @@ number of devices:
     torchrun --nproc_per_node=16 tools/lingbot_vla_v2_6b/bench.py \
         --report reports/perf/lingbot_vla_v2_6b.json ...
 
+After the timed steps the harness runs a short ``torch.profiler`` window
+and reports the collective share of device time, the achieved TFLOP/s and the
+MFU. Profiling is on by default; ``--no-profile`` skips it. The chrome trace of
+rank 0 is written next to the report.
+
 ``--dry-run`` resolves and validates the run on a laptop CPU without building
 the model, which is how the shell entry point checks its flags.
 """
@@ -73,6 +78,12 @@ from torchturbo.models.lingbot_vla_v2_6b.model import (  # noqa: E402
 from torchturbo.models.lingbot_vla_v2_6b.perf_config import (  # noqa: E402
     PerfPlan,
     load_perf_plan,
+)
+from torchturbo.models.lingbot_vla_v2_6b.perf_metrics import (  # noqa: E402
+    OVERLAP_NOTE,
+    compute_mfu,
+    lookup_peak_tflops,
+    summarize_device_times,
 )
 from torchturbo.models.lingbot_vla_v2_6b.sft_loss import (  # noqa: E402
     LingbotVLAV2SFTLoss,
@@ -143,6 +154,29 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--measure-steps", type=int, default=None, help="Measured steps."
+    )
+    parser.add_argument(
+        "--profile",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Profile a short window after the timed steps (default: on).",
+    )
+    parser.add_argument(
+        "--profile-steps",
+        type=int,
+        default=2,
+        help="Steps captured by the profiler window.",
+    )
+    parser.add_argument(
+        "--trace",
+        default=None,
+        help="Chrome trace path. Defaults to <report stem>.trace.json.",
+    )
+    parser.add_argument(
+        "--peak-tflops",
+        type=float,
+        default=None,
+        help="Dense bf16 peak per device in TFLOPS; overrides the device table.",
     )
     parser.add_argument(
         "--device",
@@ -225,6 +259,14 @@ def _resolve_steps(
         raise ValueError(f"warmup steps must be non-negative, got {warmup_steps}")
     if measure_steps < 1:
         raise ValueError(f"measure steps must be positive, got {measure_steps}")
+    if args.profile and args.profile_steps < 1:
+        raise ValueError(
+            f"profile steps must be positive, got {args.profile_steps}"
+        )
+    if args.peak_tflops is not None and args.peak_tflops <= 0:
+        raise ValueError(
+            f"peak TFLOPS must be positive, got {args.peak_tflops}"
+        )
     return warmup_steps, measure_steps
 
 
@@ -247,6 +289,9 @@ def _resolution_payload(
     *,
     warmup_steps: int,
     measure_steps: int,
+    profile: bool,
+    profile_steps: int,
+    peak_tflops: float | None,
     report: str,
     device: torch.device,
 ) -> dict[str, Any]:
@@ -259,6 +304,11 @@ def _resolution_payload(
             "warmup_steps": warmup_steps,
             "measure_steps": measure_steps,
         },
+        "profiling": {
+            "enabled": profile,
+            "steps": profile_steps,
+        },
+        "peak_tflops": peak_tflops,
         "device": device.type,
         "nproc_per_node": plan.topology.world_size,
         "report": report,
@@ -508,6 +558,34 @@ def summarize_timings(samples_ms: list[float]) -> dict[str, int | float]:
     }
 
 
+def _training_step(
+    model: torch.nn.Module,
+    optimizers: list[torch.optim.Optimizer],
+    loss_fn: LingbotVLAV2SFTLoss,
+    batch: dict[str, torch.Tensor],
+) -> float:
+    """Run one full training step and return the detached loss."""
+    for optimizer in optimizers:
+        optimizer.zero_grad(set_to_none=True)
+    outputs = model(
+        input_ids=batch["input_ids"],
+        attention_mask=batch["attention_mask"],
+    )
+    result = loss_fn(
+        outputs.logits,
+        batch["labels"],
+        batch["state"],
+        batch["actions"],
+        batch["actions_mask"],
+        noise=batch["noise"],
+        time=batch["time"],
+    )
+    result["loss"].backward()
+    for optimizer in optimizers:
+        optimizer.step()
+    return float(result["loss"].detach())
+
+
 def benchmark_steps(
     model: torch.nn.Module,
     optimizers: list[torch.optim.Optimizer],
@@ -562,26 +640,9 @@ def benchmark_steps(
     for step in range(warmup_steps + measure_steps):
         if step == warmup_steps:
             warmup_seconds = time.perf_counter() - warmup_started
-        for optimizer in optimizers:
-            optimizer.zero_grad(set_to_none=True)
         _synchronize(device)
         started = time.perf_counter()
-        outputs = model(
-            input_ids=batch["input_ids"],
-            attention_mask=batch["attention_mask"],
-        )
-        result = loss_fn(
-            outputs.logits,
-            batch["labels"],
-            batch["state"],
-            batch["actions"],
-            batch["actions_mask"],
-            noise=batch["noise"],
-            time=batch["time"],
-        )
-        result["loss"].backward()
-        for optimizer in optimizers:
-            optimizer.step()
+        loss_value = _training_step(model, optimizers, loss_fn, batch)
         _synchronize(device)
         step_local_ms = (time.perf_counter() - started) * 1000.0
         step_cluster_ms = None
@@ -592,7 +653,7 @@ def benchmark_steps(
             )
             step_cluster_ms = float(tensor.item())
         if step >= warmup_steps:
-            losses.append(float(result["loss"].detach()))
+            losses.append(loss_value)
             local_ms.append(step_local_ms)
             if step_cluster_ms is not None:
                 cluster_ms.append(step_cluster_ms)
@@ -621,13 +682,104 @@ def benchmark_steps(
     }
 
 
+def default_trace_path(report_path: str) -> str:
+    """Return the chrome trace path that sits next to the report."""
+    path = Path(report_path)
+    return str(path.with_name(f"{path.stem}.trace.json"))
+
+
+def profile_steps(
+    model: torch.nn.Module,
+    optimizers: list[torch.optim.Optimizer],
+    loss_fn: LingbotVLAV2SFTLoss,
+    config: LingbotVLAV2Config,
+    *,
+    batch_size: int,
+    seq_len: int,
+    steps: int,
+    device: torch.device,
+    dtype: torch.dtype,
+    seed: int,
+    rank: int,
+    trace_path: str,
+) -> dict[str, Any]:
+    """Profile a short steady-state window and summarize device time.
+
+    Every rank runs the profiled steps so collectives stay in sync; only rank 0
+    exports the chrome trace and derives the summary.
+
+    Args:
+        model: Warm model.
+        optimizers: Optimizers over the model parameters.
+        loss_fn: Combined SFT loss.
+        config: VLA config for the synthetic batch.
+        batch_size: Samples per step.
+        seq_len: Tokens per sample.
+        steps: Profiled steps.
+        device: Training device.
+        dtype: Batch dtype.
+        seed: Batch seed.
+        rank: Global rank.
+        trace_path: Chrome trace destination for rank 0.
+
+    Returns:
+        The profiler summary, or the enabled flag on non-zero ranks.
+
+    Raises:
+        ValueError: If ``steps`` is not positive.
+    """
+    if steps < 1:
+        raise ValueError(f"profile steps must be positive, got {steps}")
+    from torch.profiler import ProfilerActivity, profile
+
+    batch = _build_batch(
+        config,
+        batch_size=batch_size,
+        seq_len=seq_len,
+        device=device,
+        dtype=dtype,
+        seed=seed,
+    )
+    activities = [ProfilerActivity.CPU]
+    if device.type == "cuda":
+        activities.append(ProfilerActivity.CUDA)
+    with profile(
+        activities=activities,
+        record_shapes=False,
+        profile_memory=False,
+    ) as profiler:
+        for _ in range(steps):
+            _training_step(model, optimizers, loss_fn, batch)
+
+    if rank != 0:
+        return {"enabled": True, "steps": steps}
+
+    entries = [
+        (event.key, float(event.self_device_time_total))
+        for event in profiler.key_averages()
+    ]
+    summary = summarize_device_times(entries, steps=steps)
+    destination = Path(trace_path)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    profiler.export_chrome_trace(str(destination))
+    return {
+        "enabled": True,
+        "steps": steps,
+        "trace": str(destination),
+        "overlap": OVERLAP_NOTE,
+        **summary,
+    }
+
+
+def _device_name(device: torch.device) -> str:
+    if device.type == "cuda":
+        return torch.cuda.get_device_name(device)
+    return platform.processor() or "cpu"
+
+
 def _environment(
     device: torch.device, *, rank: int, world_size: int
 ) -> dict[str, Any]:
-    if device.type == "cuda":
-        device_name = torch.cuda.get_device_name(device)
-    else:
-        device_name = platform.processor() or "cpu"
     return {
         "hostname": socket.gethostname(),
         "platform": platform.platform(),
@@ -635,7 +787,7 @@ def _environment(
         "torch": torch.__version__,
         "cuda": torch.version.cuda,
         "device": device.type,
-        "device_name": device_name,
+        "device_name": _device_name(device),
         "rank": rank,
         "world_size": world_size,
     }
@@ -646,6 +798,8 @@ def build_report(
     *,
     benchmark: dict[str, Any],
     environment: dict[str, Any],
+    mfu: dict[str, Any],
+    profiling: dict[str, Any],
 ) -> dict[str, Any]:
     """Assemble the JSON benchmark report."""
     return {
@@ -667,6 +821,8 @@ def build_report(
             "tokens_per_second": benchmark["tokens_per_second"],
         },
         "loss": benchmark["loss"],
+        "mfu": mfu,
+        "profiling": profiling,
         "scope": {
             "action_expert": "not instantiated; backbone plus action head only",
             "fsdp2_units": "transformer layers; embedding and action head replicated",
@@ -751,6 +907,22 @@ def _print_summary(report: dict[str, Any], report_path: str) -> None:
         f" loss_first={report['loss']['first']:.6f}"
         f" loss_last={report['loss']['last']:.6f}"
     )
+    mfu = report["mfu"]
+    if mfu["mfu"] is not None:
+        print(
+            "bench:"
+            f" achieved_tflops_per_device={mfu['achieved_tflops_per_device']:.2f}"
+            f" peak_tflops_per_device={mfu['peak_tflops_per_device']:.2f}"
+            f" mfu={mfu['mfu']:.4f}"
+        )
+    profiling = report["profiling"]
+    if profiling.get("enabled") and "collective_share" in profiling:
+        print(
+            "bench:"
+            f" collective_share={profiling['collective_share']:.4f}"
+            f" collective_ms_per_step="
+            f"{profiling['collective_time_ms_per_step']:.3f}"
+        )
     print(f"report: {report_path}")
 
 
@@ -776,6 +948,9 @@ def _run(args: argparse.Namespace) -> int:
                     plan,
                     warmup_steps=warmup_steps,
                     measure_steps=measure_steps,
+                    profile=args.profile,
+                    profile_steps=args.profile_steps,
+                    peak_tflops=args.peak_tflops,
                     report=args.report,
                     device=device,
                 ),
@@ -835,12 +1010,46 @@ def _run(args: argparse.Namespace) -> int:
     )
     benchmark["setup_seconds"] = setup_seconds
 
+    if args.profile:
+        trace_path = args.trace or default_trace_path(args.report)
+        profiling = profile_steps(
+            model,
+            optimizers,
+            loss_fn,
+            config,
+            batch_size=plan.model.batch_size,
+            seq_len=plan.workload.seq_len,
+            steps=args.profile_steps,
+            device=device,
+            dtype=dtype,
+            seed=args.seed + 1,
+            rank=rank,
+            trace_path=trace_path,
+        )
+    else:
+        profiling = {"enabled": False}
+
+    parameters = sum(parameter.numel() for parameter in model.parameters())
+    if args.peak_tflops is not None:
+        peak_tflops, peak_source = args.peak_tflops, "override"
+    else:
+        peak_tflops, peak_source = lookup_peak_tflops(_device_name(device))
+    mfu = compute_mfu(
+        parameters,
+        plan.model.batch_size * plan.workload.seq_len,
+        benchmark["step_time_ms"]["median_ms"],
+        peak_tflops,
+        peak_source=peak_source,
+    )
+
     report = build_report(
         plan,
         benchmark=benchmark,
         environment=_environment(
             device, rank=rank, world_size=plan.topology.world_size
         ),
+        mfu=mfu,
+        profiling=profiling,
     )
     report["benchmark"]["setup_seconds"] = setup_seconds
 

@@ -327,6 +327,8 @@ def test_bench_dry_run_resolves_a_search_candidate(tmp_path):
     assert payload["workload"]["seq_len"] == 2048
     assert payload["workload"]["use_compile"] is False
     assert payload["nproc_per_node"] == 8
+    assert payload["profiling"] == {"enabled": True, "steps": 2}
+    assert payload["peak_tflops"] is None
 
 
 def test_timing_summary_uses_nearest_rank_p90():
@@ -371,6 +373,106 @@ def test_benchmark_runs_the_real_step_loop_on_the_truncated_cpu_profile():
     assert result["tokens_per_second"] > 0.0
     assert result["loss"]["finite"]
     assert isinstance(result["loss"]["first"], float)
+
+
+def test_bench_dry_run_rejects_a_zero_profile_window(tmp_path):
+    result = _run(
+        [
+            sys.executable,
+            str(BENCH_SCRIPT),
+            "--topology-config",
+            str(PROFILE_PATH),
+            "--report",
+            str(tmp_path / "candidate.json"),
+            "--seq-len",
+            "2048",
+            "--fsdp-shard",
+            "16",
+            "--profile-steps",
+            "0",
+            "--dry-run",
+        ]
+    )
+
+    assert result.returncode == 2
+    assert "profile steps" in result.stderr
+
+
+def test_build_report_carries_mfu_and_profiling(plan):
+    step_time = {
+        "count": 10,
+        "mean_ms": 100.0,
+        "median_ms": 100.0,
+        "p90_ms": 110.0,
+        "min_ms": 90.0,
+        "max_ms": 110.0,
+        "stddev_ms": 1.0,
+    }
+    benchmark = {
+        "warmup_steps": 3,
+        "measure_steps": 10,
+        "warmup_seconds": 1.0,
+        "step_time_ms": step_time,
+        "local_step_time_ms": step_time,
+        "cluster_step_time_ms": step_time,
+        "step_time_samples_ms": [100.0],
+        "tokens_per_second": 20.0,
+        "loss": {"first": 1.0, "last": 0.5, "finite": True},
+    }
+    mfu = {"mfu": 0.5, "parameters": 4_400_000_000}
+    profiling = {"enabled": True, "steps": 2, "collective_share": 0.1}
+
+    report = bench.build_report(
+        plan,
+        benchmark=benchmark,
+        environment={"device": "cuda"},
+        mfu=mfu,
+        profiling=profiling,
+    )
+
+    assert report["mfu"] is mfu
+    assert report["profiling"] is profiling
+    assert report["steps"]["tokens_per_second"] == 20.0
+    assert report["topology"]["fsdp2_shard_degree"] == 16
+
+
+def test_default_trace_path_sits_next_to_the_report():
+    assert bench.default_trace_path("reports/perf/run.json") == (
+        "reports/perf/run.trace.json"
+    )
+
+
+def test_profiler_window_records_a_trace_on_cpu(tmp_path):
+    profile = load_sft_config(SMOKE_CONFIG_PATH)
+    config = profile.build_model_config(REPO_ROOT)
+    torch.manual_seed(0)
+    model = TurboLingbotVLAV2ForConditionalGeneration(config)
+    model.train()
+    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3)
+    loss_fn = LingbotVLAV2SFTLoss(model.model.action_head)
+    trace = tmp_path / "tiny.trace.json"
+
+    summary = bench.profile_steps(
+        model,
+        [optimizer],
+        loss_fn,
+        config,
+        batch_size=1,
+        seq_len=16,
+        steps=1,
+        device=torch.device("cpu"),
+        dtype=torch.float32,
+        seed=0,
+        rank=0,
+        trace_path=str(trace),
+    )
+
+    assert summary["enabled"] is True
+    assert summary["steps"] == 1
+    assert summary["trace"] == str(trace)
+    assert summary["device_time_ms_per_step"] >= 0.0
+    assert summary["collective_share"] == 0.0
+    assert trace.is_file()
 
 
 def test_report_writing_creates_the_parent_directory(tmp_path):

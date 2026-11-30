@@ -7,7 +7,8 @@
 #       --seq-len 2048 --report reports/perf/lingbot_vla_v2_6b.json
 #
 # The script resolves and validates the topology through the Python benchmark
-# and launches one torchrun process per rank. Pass --dry-run to check
+# and launches one torchrun process per rank. A torch.profiler window runs
+# after the timed steps; pass --no-profile to skip it. Pass --dry-run to check
 # the flags on a CPU-only host without building the model.
 #
 # Environment:
@@ -37,6 +38,10 @@ REPORT="reports/perf/lingbot_vla_v2_6b.json"
 WARMUP_STEPS=""
 MEASURE_STEPS=""
 LAYERS=""
+PROFILE=1
+PROFILE_STEPS=""
+TRACE=""
+PEAK_TFLOPS=""
 DRY_RUN=0
 
 usage() {
@@ -105,6 +110,25 @@ while [[ $# -gt 0 ]]; do
             LAYERS="$2"
             shift 2
             ;;
+        --no-profile)
+            PROFILE=0
+            shift
+            ;;
+        --profile-steps)
+            require_value "$@"
+            PROFILE_STEPS="$2"
+            shift 2
+            ;;
+        --trace)
+            require_value "$@"
+            TRACE="$2"
+            shift 2
+            ;;
+        --peak-tflops)
+            require_value "$@"
+            PEAK_TFLOPS="$2"
+            shift 2
+            ;;
         --dry-run)
             DRY_RUN=1
             shift
@@ -150,6 +174,13 @@ fi
 if [[ -n "${LAYERS}" && ! "${LAYERS}" =~ ^[1-9][0-9]*$ ]]; then
     die "--layers must be a positive integer, got '${LAYERS}'"
 fi
+if [[ -n "${PROFILE_STEPS}" && ! "${PROFILE_STEPS}" =~ ^[1-9][0-9]*$ ]]; then
+    die "--profile-steps must be a positive integer, got '${PROFILE_STEPS}'"
+fi
+if [[ -n "${PEAK_TFLOPS}" ]] && ! awk -v value="${PEAK_TFLOPS}" \
+    'BEGIN { exit !(value ~ /^[0-9]+([.][0-9]+)?$/ && value > 0) }'; then
+    die "--peak-tflops must be a positive number, got '${PEAK_TFLOPS}'"
+fi
 
 cd "${REPO_ROOT}"
 
@@ -175,6 +206,18 @@ if [[ -n "${MEASURE_STEPS}" ]]; then
 fi
 if [[ -n "${LAYERS}" ]]; then
     COMMON_ARGS+=(--layers "${LAYERS}")
+fi
+if [[ "${PROFILE}" == "0" ]]; then
+    COMMON_ARGS+=(--no-profile)
+fi
+if [[ -n "${PROFILE_STEPS}" ]]; then
+    COMMON_ARGS+=(--profile-steps "${PROFILE_STEPS}")
+fi
+if [[ -n "${TRACE}" ]]; then
+    COMMON_ARGS+=(--trace "${TRACE}")
+fi
+if [[ -n "${PEAK_TFLOPS}" ]]; then
+    COMMON_ARGS+=(--peak-tflops "${PEAK_TFLOPS}")
 fi
 
 TORCHRUN_CMD=(

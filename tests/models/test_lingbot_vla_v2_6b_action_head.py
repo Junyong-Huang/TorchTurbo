@@ -10,6 +10,9 @@ from __future__ import annotations
 import pytest
 import torch
 
+from torchturbo.models.lingbot_vla_v2_6b.action_collator import (
+    LingbotVLAV2ActionCollator,
+)
 from torchturbo.models.lingbot_vla_v2_6b.action_head import (
     ActionHeadProjections,
     FlowMatchingActionHead,
@@ -59,17 +62,18 @@ VISION_CONFIG = {
 
 def _vla_config(**overrides) -> LingbotVLAV2Config:
     """Return a tiny VLA config with the checkpoint action widths."""
-    return LingbotVLAV2Config(
-        text_config=dict(TEXT_CONFIG),
-        vision_config=dict(VISION_CONFIG),
-        dtype="float32",
-        expert_hidden_size=16,
-        chunk_size=6,
-        max_state_dim=55,
-        max_action_dim=55,
-        action_dim=8,
-        **overrides,
-    )
+    values = {
+        "text_config": dict(TEXT_CONFIG),
+        "vision_config": dict(VISION_CONFIG),
+        "dtype": "float32",
+        "expert_hidden_size": 16,
+        "chunk_size": 6,
+        "max_state_dim": 55,
+        "max_action_dim": 55,
+        "action_dim": 8,
+    }
+    values.update(overrides)
+    return LingbotVLAV2Config(**values)
 
 
 @pytest.fixture(scope="module")
@@ -359,4 +363,271 @@ def test_head_rejects_unknown_loss_type():
     with pytest.raises(ValueError, match="loss_type"):
         FlowMatchingActionHead(
             bad_config, ActionHeadProjections.build(bad_config)
+        )
+
+
+def _collator_samples():
+    return [
+        {
+            "state": torch.arange(1.0, 4.0),
+            "actions": torch.randn(4, 3),
+        },
+        {
+            "state": torch.arange(1.0, 3.0),
+            "actions": torch.randn(2, 2),
+        },
+    ]
+
+
+def test_action_collator_pads_to_checkpoint_widths(config):
+    collator = LingbotVLAV2ActionCollator(config)
+    samples = _collator_samples()
+    batch = collator(samples)
+
+    assert batch["state"].shape == (2, config.max_state_dim)
+    assert batch["actions"].shape == (2, config.chunk_size, config.max_action_dim)
+    assert batch["actions_mask"].shape == (
+        2,
+        config.chunk_size,
+        config.max_action_dim,
+    )
+    assert batch["actions_mask"].dtype == torch.bool
+
+    assert torch.equal(batch["state"][0, :3], samples[0]["state"])
+    assert torch.equal(batch["state"][1, :2], samples[1]["state"])
+    assert torch.equal(batch["actions"][1, :2, :2], samples[1]["actions"])
+    assert batch["state"][1, 2:].eq(0).all()
+    assert batch["actions"][0, 4:].eq(0).all()
+    assert batch["actions"][1, 2:].eq(0).all()
+
+    first_mask = batch["actions_mask"][0]
+    assert first_mask[:4, :3].all()
+    assert not first_mask[4:].any()
+    assert not first_mask[:, 3:].any()
+    second_mask = batch["actions_mask"][1]
+    assert second_mask[:2, :2].all()
+    assert not second_mask[2:].any()
+    assert not second_mask[:, 2:].any()
+
+
+def test_action_collator_folds_action_is_pad_into_the_mask(config):
+    collator = LingbotVLAV2ActionCollator(config)
+    sample = {
+        "state": torch.zeros(3),
+        "actions": torch.randn(5, 3),
+        "action_is_pad": torch.tensor([False, False, False, True, True]),
+    }
+    batch = collator([sample])
+    mask = batch["actions_mask"][0]
+    assert mask[:3, :3].all()
+    assert not mask[3:].any()
+    # Padded steps keep the dataset values; only the mask excludes them.
+    assert torch.equal(batch["actions"][0, :5, :3], sample["actions"])
+
+
+def test_action_collator_casts_the_configured_dtype(config):
+    collator = LingbotVLAV2ActionCollator(config, dtype=torch.float32)
+    samples = [
+        {
+            "state": torch.zeros(2, dtype=torch.float64),
+            "actions": torch.zeros(1, 2, dtype=torch.float64),
+        }
+    ]
+    batch = collator(samples)
+    assert batch["state"].dtype == torch.float32
+    assert batch["actions"].dtype == torch.float32
+
+
+def test_action_collator_rejects_invalid_samples(config):
+    collator = LingbotVLAV2ActionCollator(config)
+    valid_state = torch.zeros(2)
+    valid_actions = torch.zeros(1, 2)
+
+    with pytest.raises(ValueError, match="at least one sample"):
+        collator([])
+    with pytest.raises(ValueError, match="state must be a 1-D"):
+        collator([{"state": torch.zeros(2, 2), "actions": valid_actions}])
+    with pytest.raises(ValueError, match="max_state_dim"):
+        collator(
+            [
+                {
+                    "state": torch.zeros(config.max_state_dim + 1),
+                    "actions": valid_actions,
+                }
+            ]
+        )
+    with pytest.raises(ValueError, match="actions must be a 2-D"):
+        collator([{"state": valid_state, "actions": torch.zeros(2)}])
+    with pytest.raises(ValueError, match="chunk_size"):
+        collator(
+            [
+                {
+                    "state": valid_state,
+                    "actions": torch.zeros(config.chunk_size + 1, 2),
+                }
+            ]
+        )
+    with pytest.raises(ValueError, match="max_action_dim"):
+        collator(
+            [
+                {
+                    "state": valid_state,
+                    "actions": torch.zeros(1, config.max_action_dim + 1),
+                }
+            ]
+        )
+    with pytest.raises(ValueError, match="action_is_pad must be bool"):
+        collator(
+            [
+                {
+                    "state": valid_state,
+                    "actions": valid_actions,
+                    "action_is_pad": torch.zeros(1),
+                }
+            ]
+        )
+    with pytest.raises(ValueError, match="action_is_pad must be shaped"):
+        collator(
+            [
+                {
+                    "state": valid_state,
+                    "actions": valid_actions,
+                    "action_is_pad": torch.zeros(2, dtype=torch.bool),
+                }
+            ]
+        )
+    with pytest.raises(ValueError, match="supervises no action element"):
+        collator(
+            [
+                {
+                    "state": valid_state,
+                    "actions": valid_actions,
+                    "action_is_pad": torch.ones(1, dtype=torch.bool),
+                }
+            ]
+        )
+
+
+def test_collator_outputs_match_the_model_vla_input_keys(model, config):
+    collator = LingbotVLAV2ActionCollator(config)
+    batch = collator(_collator_samples())
+    assert set(batch) == set(model.vla_input_keys)
+
+
+def test_forward_loss_with_mask_matches_the_official_masked_mean(head):
+    state, actions, noise, time = _head_inputs(head, batch_size=2)
+    mask = torch.zeros(
+        2, head.chunk_size, head.max_action_dim, dtype=torch.bool
+    )
+    mask[:, :3, :5] = True
+    mask[1, 4, :2] = True
+
+    out = head(state, actions, noise=noise, time=time, actions_mask=mask)
+
+    elementwise = torch.nn.functional.mse_loss(
+        noise - actions, out["velocity"], reduction="none"
+    )
+    expected = (elementwise * mask).sum() / mask.sum()
+    expected_batch_mean = (elementwise * mask).sum(dim=(1, 2)) / mask.sum(
+        dim=(1, 2)
+    ).clamp(min=1)
+
+    assert torch.isfinite(out["loss"])
+    assert out["loss"].item() > 0
+    assert torch.allclose(out["loss"], expected, atol=1e-6)
+    assert torch.allclose(
+        out["metrics"]["batch_mean_loss"], expected_batch_mean.detach()
+    )
+    assert out["metrics"]["valid_action_count"].item() == mask.sum().item()
+
+
+def test_forward_masked_loss_ignores_unmasked_action_elements(head):
+    state, actions, noise, time = _head_inputs(head, batch_size=1)
+    hidden_states = torch.randn(1, head.chunk_size, head.expert_hidden_size)
+    mask = torch.zeros(
+        1, head.chunk_size, head.max_action_dim, dtype=torch.bool
+    )
+    mask[:, :2, :3] = True
+
+    baseline = head(
+        state,
+        actions,
+        noise=noise,
+        time=time,
+        hidden_states=hidden_states,
+        actions_mask=mask,
+    )
+    changed_actions = actions.clone()
+    changed_actions[:, 2:, :] += 5.0
+    changed_actions[:, :, 3:] += 5.0
+    changed = head(
+        state,
+        changed_actions,
+        noise=noise,
+        time=time,
+        hidden_states=hidden_states,
+        actions_mask=mask,
+    )
+    assert torch.equal(baseline["loss"], changed["loss"])
+
+
+def test_forward_full_mask_matches_the_slice_loss(config):
+    full_config = _vla_config(action_dim=config.max_action_dim)
+    head = FlowMatchingActionHead(
+        full_config, ActionHeadProjections.build(full_config)
+    )
+    state = torch.randn(2, head.max_state_dim)
+    actions = torch.randn(2, head.chunk_size, head.max_action_dim)
+    noise = torch.randn_like(actions)
+    time = torch.rand(2)
+
+    unmasked = head(state, actions, noise=noise, time=time)
+    mask = torch.ones(
+        2, head.chunk_size, head.max_action_dim, dtype=torch.bool
+    )
+    masked = head(state, actions, noise=noise, time=time, actions_mask=mask)
+    assert torch.allclose(unmasked["loss"], masked["loss"], atol=1e-6)
+    assert torch.allclose(
+        unmasked["metrics"]["batch_mean_loss"],
+        masked["metrics"]["batch_mean_loss"],
+        atol=1e-6,
+    )
+
+
+def test_forward_rejects_invalid_actions_mask(head):
+    state, actions, noise, time = _head_inputs(head)
+    valid_mask = torch.ones(
+        2, head.chunk_size, head.max_action_dim, dtype=torch.bool
+    )
+    with pytest.raises(ValueError, match="actions_mask must be shaped"):
+        head(
+            state,
+            actions,
+            noise=noise,
+            time=time,
+            actions_mask=valid_mask[:, :, :-1],
+        )
+    with pytest.raises(ValueError, match="batch dimension"):
+        head(
+            state,
+            actions,
+            noise=noise,
+            time=time,
+            actions_mask=valid_mask[:1],
+        )
+    with pytest.raises(ValueError, match="actions_mask must be bool"):
+        head(
+            state,
+            actions,
+            noise=noise,
+            time=time,
+            actions_mask=valid_mask.float(),
+        )
+    with pytest.raises(ValueError, match="supervises no action element"):
+        head(
+            state,
+            actions,
+            noise=noise,
+            time=time,
+            actions_mask=torch.zeros_like(valid_mask),
         )

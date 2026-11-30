@@ -26,6 +26,11 @@ from .memory_estimate import (
     estimate_training_memory,
 )
 from .model import TurboLingbotVLAV2ForConditionalGeneration
+from .sft_data import (
+    LingbotVLAV2SFTCollator,
+    LingbotVLAV2SFTTemplate,
+    SFT_OUTPUT_KEYS,
+)
 from .moe import (
     EXPERT_PARALLEL_SHARD_DIMS,
     ExpertParallelLayout,
@@ -52,12 +57,15 @@ __all__ = [
     "LingbotVLAV2Capabilities",
     "LingbotVLAV2Config",
     "LingbotTokenMoe",
+    "LingbotVLAV2SFTCollator",
+    "LingbotVLAV2SFTTemplate",
     "MOE_BACKEND_EAGER",
     "MOE_BACKEND_FUSED",
     "MultiModalCapabilities",
     "ParameterBreakdown",
     "SUPPORTED_MOE_BACKENDS",
     "SequenceCapabilities",
+    "SFT_OUTPUT_KEYS",
     "SharedExpertMLP",
     "TrainingCapabilities",
     "TrainingMemoryEstimate",

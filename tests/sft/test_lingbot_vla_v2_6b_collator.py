@@ -1,0 +1,472 @@
+"""SFT data-pipeline tests for LingBot-VLA-V2 6B.
+
+The tests use a deterministic character tokenizer and a torch-only image
+patchifier, so the 28 GB checkpoint, PIL and the HuggingFace processor are not
+needed. They pin the SFT sample contract:
+
+* one ``camera_wrist_right`` image expands to its Qwen3-VL patch grid,
+* prompt tokens are masked in ``labels`` and answer tokens are supervised,
+* joint state and action chunks are padded to the checkpoint widths,
+* the batch carries the exact keys the adapter forwards.
+"""
+
+from __future__ import annotations
+
+import math
+import sys
+import types
+
+import pytest
+import torch
+
+from torchturbo.models.lingbot_vla_v2_6b import lf_template, swift_template
+from torchturbo.models.lingbot_vla_v2_6b.configuration_lingbot_vla_v2_6b import (
+    LingbotVLAV2Config,
+)
+from torchturbo.models.lingbot_vla_v2_6b.sft_data import (
+    IGNORE_INDEX,
+    IMAGE_TOKEN,
+    SFT_OUTPUT_KEYS,
+    VISION_END_TOKEN,
+    VISION_START_TOKEN,
+    LingbotVLAV2SFTCollator,
+)
+
+TEXT_CONFIG = {
+    "vocab_size": 128,
+    "hidden_size": 32,
+    "intermediate_size": 64,
+    "num_hidden_layers": 2,
+    "num_attention_heads": 2,
+    "num_key_value_heads": 1,
+    "head_dim": 16,
+    "max_position_embeddings": 512,
+    "rms_norm_eps": 1e-6,
+    "rope_theta": 5000000.0,
+    "rope_scaling": {
+        "rope_type": "default",
+        "mrope_section": [4, 3, 3],
+        "mrope_interleaved": True,
+    },
+    "dtype": "float32",
+}
+VISION_CONFIG = {
+    "depth": 1,
+    "hidden_size": 32,
+    "intermediate_size": 64,
+    "num_heads": 2,
+    "in_channels": 3,
+    "patch_size": 16,
+    "spatial_merge_size": 2,
+    "temporal_patch_size": 2,
+    "out_hidden_size": 32,
+    "num_position_embeddings": 16,
+    "deepstack_visual_indexes": [0],
+    "dtype": "float32",
+}
+
+_SPECIAL_IDS = {
+    VISION_START_TOKEN: 5,
+    VISION_END_TOKEN: 6,
+    IMAGE_TOKEN: 7,
+    "<|im_start|>": 8,
+    "<|im_end|>": 9,
+}
+
+
+class FakeTokenizer:
+    """Deterministic tokenizer with a Qwen3-VL style media vocabulary."""
+
+    pad_token_id = 0
+    eos_token_id = 1
+
+    def convert_tokens_to_ids(self, token: str) -> int:
+        return _SPECIAL_IDS[token]
+
+    def apply_chat_template(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        tokenize: bool = False,
+        add_generation_prompt: bool = False,
+    ) -> str:
+        assert tokenize is False
+        parts = [
+            f"<|im_start|>{message['role']}\n{message['content']}<|im_end|>\n"
+            for message in messages
+        ]
+        if add_generation_prompt:
+            parts.append("<|im_start|>assistant\n")
+        return "".join(parts)
+
+    def __call__(
+        self, text: str, *, add_special_tokens: bool = False
+    ) -> dict[str, list[int]]:
+        assert add_special_tokens is False
+        specials = sorted(_SPECIAL_IDS.items(), key=lambda item: -len(item[0]))
+        input_ids = []
+        index = 0
+        while index < len(text):
+            for token, token_id in specials:
+                if text.startswith(token, index):
+                    input_ids.append(token_id)
+                    index += len(token)
+                    break
+            else:
+                # Regular characters map into the embedding rows above the
+                # special ids; the mapping only has to be deterministic.
+                input_ids.append(20 + ord(text[index]) % 60)
+                index += 1
+        return {"input_ids": input_ids, "attention_mask": [1] * len(input_ids)}
+
+
+class TorchImageProcessor:
+    """Patchify square camera images without PIL or the HF processor."""
+
+    def __init__(self, patch_size: int = 16, temporal_patch_size: int = 2) -> None:
+        self.patch_size = patch_size
+        self.temporal_patch_size = temporal_patch_size
+
+    def __call__(
+        self, images: list[torch.Tensor], *, return_tensors: str = "pt"
+    ) -> dict[str, torch.Tensor]:
+        assert return_tensors == "pt"
+        patch_size = self.patch_size
+        temporal = self.temporal_patch_size
+        patches = []
+        grids = []
+        for image in images:
+            channels, height, width = image.shape
+            grid_h = height // patch_size
+            grid_w = width // patch_size
+            assert grid_h * patch_size == height
+            assert grid_w * patch_size == width
+            blocks = image.reshape(
+                channels, grid_h, patch_size, grid_w, patch_size
+            )
+            blocks = blocks.permute(1, 3, 0, 2, 4)
+            blocks = blocks.unsqueeze(3).expand(
+                grid_h, grid_w, channels, temporal, patch_size, patch_size
+            )
+            patches.append(
+                blocks.reshape(
+                    grid_h * grid_w,
+                    channels * temporal * patch_size * patch_size,
+                )
+            )
+            grids.append([1, grid_h, grid_w])
+        return {
+            "pixel_values": torch.cat(patches, dim=0),
+            "image_grid_thw": torch.tensor(grids, dtype=torch.long),
+        }
+
+
+def _vla_config(**overrides) -> LingbotVLAV2Config:
+    values = {
+        "text_config": dict(TEXT_CONFIG),
+        "vision_config": dict(VISION_CONFIG),
+        "dtype": "float32",
+        "expert_hidden_size": 16,
+        "chunk_size": 6,
+        "max_state_dim": 55,
+        "max_action_dim": 55,
+        "action_dim": 8,
+    }
+    values.update(overrides)
+    return LingbotVLAV2Config(**values)
+
+
+def _sample(
+    instruction: str = "pick up the cube",
+    answer: str | None = "grasp the red cube",
+    *,
+    with_image: bool = True,
+) -> dict:
+    content = f"<image>{instruction}" if with_image else instruction
+    messages = [{"role": "user", "content": content}]
+    if answer is not None:
+        messages.append({"role": "assistant", "content": answer})
+    sample = {
+        "messages": messages,
+        "state": torch.arange(51, dtype=torch.float32),
+        "actions": torch.randn(6, 8),
+    }
+    if with_image:
+        sample["images"] = [torch.rand(3, 256, 256)]
+    return sample
+
+
+@pytest.fixture(scope="module")
+def config() -> LingbotVLAV2Config:
+    return _vla_config()
+
+
+@pytest.fixture(scope="module")
+def tokenizer() -> FakeTokenizer:
+    return FakeTokenizer()
+
+
+@pytest.fixture(scope="module")
+def collator(config, tokenizer) -> LingbotVLAV2SFTCollator:
+    return LingbotVLAV2SFTCollator(
+        config,
+        tokenizer,
+        image_processor=TorchImageProcessor(),
+        max_length=512,
+    )
+
+
+def _answer_ids(tokenizer: FakeTokenizer, sample: dict) -> list[int]:
+    messages = sample["messages"]
+    full_text = tokenizer.apply_chat_template(messages, tokenize=False)
+    prompt_text = tokenizer.apply_chat_template(
+        messages[:-1], tokenize=False, add_generation_prompt=True
+    )
+    answer_text = full_text[len(prompt_text) :]
+    return tokenizer(answer_text, add_special_tokens=False)["input_ids"]
+
+
+def test_batch_carries_model_and_loss_keys(collator):
+    batch = collator(
+        [
+            _sample(),
+            _sample(instruction="open the drawer", answer="pull the handle"),
+        ]
+    )
+
+    assert set(SFT_OUTPUT_KEYS) <= set(batch)
+    assert set(batch) == set(SFT_OUTPUT_KEYS) | {
+        "pixel_values",
+        "image_grid_thw",
+    }
+    assert batch["input_ids"].shape[0] == 2
+    assert batch["attention_mask"].shape == batch["input_ids"].shape
+    assert batch["labels"].shape == batch["input_ids"].shape
+    assert batch["input_ids"].dtype == torch.long
+    assert batch["labels"].dtype == torch.long
+    assert batch["attention_mask"].dtype == torch.long
+    assert batch["state"].shape == (2, 55)
+    assert batch["actions"].shape == (2, 6, 55)
+    assert batch["actions_mask"].shape == (2, 6, 55)
+    assert batch["actions_mask"].dtype == torch.bool
+    assert batch["pixel_values"].shape == (2 * 256, 3 * 2 * 16 * 16)
+    assert batch["image_grid_thw"].tolist() == [[1, 16, 16], [1, 16, 16]]
+    assert batch["pixel_values"].dtype == torch.float32
+
+
+def test_labels_mask_prompt_and_supervise_the_answer(collator, tokenizer):
+    sample = _sample()
+    batch = collator([sample])
+    labels = batch["labels"][0]
+    answer_ids = _answer_ids(tokenizer, sample)
+    supervised = (labels != IGNORE_INDEX).nonzero().flatten()
+
+    assert supervised.numel() == len(answer_ids)
+    assert labels[supervised].tolist() == answer_ids
+    first = int(supervised[0])
+    assert (labels[:first] == IGNORE_INDEX).all()
+    # The supervised suffix is the assistant answer, not padding.
+    assert first + len(answer_ids) == labels.numel()
+
+
+def test_camera_placeholder_expands_to_the_patch_grid(collator):
+    batch = collator([_sample()])
+    input_ids = batch["input_ids"][0]
+    image_token_id = _SPECIAL_IDS[IMAGE_TOKEN]
+    grid = batch["image_grid_thw"][0]
+    num_image_tokens = math.prod(grid.tolist()) // (2**2)
+
+    assert num_image_tokens == 64
+    assert int((input_ids == image_token_id).sum()) == num_image_tokens
+    assert int((input_ids == _SPECIAL_IDS[VISION_START_TOKEN]).sum()) == 1
+    assert int((input_ids == _SPECIAL_IDS[VISION_END_TOKEN]).sum()) == 1
+
+
+def test_action_chunk_padding_and_mask(collator):
+    full = _sample()
+    padded = _sample(instruction="open the drawer", answer="pull the handle")
+    padded["actions"] = torch.randn(4, 6)
+    padded["action_is_pad"] = torch.tensor([False, False, True, True])
+    batch = collator([full, padded])
+
+    state = batch["state"]
+    actions = batch["actions"]
+    mask = batch["actions_mask"]
+
+    assert torch.equal(state[0, 51:], torch.zeros(4))
+    assert torch.equal(actions[0, :, 8:], torch.zeros(6, 47))
+    assert mask[0, :, :8].all()
+    assert not mask[0, :, 8:].any()
+
+    assert mask[1, :2, :6].all()
+    assert not mask[1, 2:4, :6].any()
+    assert not mask[1, 4:].any()
+    assert torch.equal(actions[1, 4:], torch.zeros(2, 55))
+
+
+def test_left_padding_keeps_the_token_row_contiguous(
+    config, tokenizer, collator
+):
+    short = _sample(instruction="go", answer="ok")
+    long = _sample(instruction="walk to the table and pick the cube")
+    left = LingbotVLAV2SFTCollator(
+        config,
+        tokenizer,
+        image_processor=TorchImageProcessor(),
+        padding_side="left",
+        max_length=512,
+    )
+    right_batch = collator([short, long])
+    left_batch = left([short, long])
+    length = left_batch["input_ids"].shape[1]
+    short_length = int(right_batch["attention_mask"][0].sum())
+
+    assert left_batch["input_ids"].shape == right_batch["input_ids"].shape
+    assert (left_batch["input_ids"][0, : length - short_length] == 0).all()
+    assert (left_batch["attention_mask"][0, : length - short_length] == 0).all()
+    assert (left_batch["labels"][0, : length - short_length] == IGNORE_INDEX).all()
+    assert left_batch["input_ids"][0, length - short_length :].tolist() == (
+        right_batch["input_ids"][0, :short_length].tolist()
+    )
+    assert left_batch["labels"][0, length - short_length :].tolist() == (
+        right_batch["labels"][0, :short_length].tolist()
+    )
+
+
+def test_action_only_sample_has_no_language_supervision(collator):
+    sample = _sample(answer=None)
+    batch = collator([sample])
+
+    assert not (batch["labels"] != IGNORE_INDEX).any()
+    assert batch["actions_mask"].any()
+
+
+def test_raw_images_require_an_image_processor(config, tokenizer):
+    collator = LingbotVLAV2SFTCollator(config, tokenizer)
+    with pytest.raises(ValueError, match="image_processor"):
+        collator([_sample()])
+
+
+def test_empty_batch_is_rejected(collator):
+    with pytest.raises(ValueError, match="at least one sample"):
+        collator([])
+
+
+def test_missing_action_fields_are_rejected(collator):
+    sample = _sample()
+    del sample["actions"]
+    with pytest.raises(ValueError, match="actions"):
+        collator([sample])
+
+
+def test_mixed_media_batch_is_rejected(collator):
+    with pytest.raises(ValueError, match="mix"):
+        collator([_sample(), _sample(with_image=False)])
+
+
+def test_token_budget_overflow_is_rejected(config, tokenizer):
+    collator = LingbotVLAV2SFTCollator(
+        config,
+        tokenizer,
+        image_processor=TorchImageProcessor(),
+        max_length=32,
+    )
+    with pytest.raises(ValueError, match="max_length"):
+        collator([_sample()])
+
+
+def _install_fake_llamafactory(monkeypatch):
+    calls: dict = {}
+    templates: dict = {}
+
+    def register_template(**kwargs):
+        calls.update(kwargs)
+        templates[kwargs["name"]] = kwargs
+
+    def string_formatter(*, slots):
+        return {"slots": tuple(slots)}
+
+    def get_mm_plugin(**kwargs):
+        return {"plugin": kwargs}
+
+    package = types.ModuleType("llamafactory")
+    package.__path__ = []
+    data = types.ModuleType("llamafactory.data")
+    data.__path__ = []
+    template_module = types.ModuleType("llamafactory.data.template")
+    template_module.TEMPLATES = templates
+    template_module.register_template = register_template
+    formatter_module = types.ModuleType("llamafactory.data.formatter")
+    formatter_module.StringFormatter = string_formatter
+    plugin_module = types.ModuleType("llamafactory.data.mm_plugin")
+    plugin_module.get_mm_plugin = get_mm_plugin
+
+    for name, module in {
+        "llamafactory": package,
+        "llamafactory.data": data,
+        "llamafactory.data.template": template_module,
+        "llamafactory.data.formatter": formatter_module,
+        "llamafactory.data.mm_plugin": plugin_module,
+    }.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    return calls, templates
+
+
+def test_llamafactory_template_registration(monkeypatch):
+    calls, templates = _install_fake_llamafactory(monkeypatch)
+
+    lf_template.register()
+
+    assert "lingbot_vla_v2_6b" in templates
+    assert calls["name"] == "lingbot_vla_v2_6b"
+    assert calls["mm_plugin"]["plugin"]["name"] == "qwen3_vl"
+    assert calls["mm_plugin"]["plugin"]["image_token"] == IMAGE_TOKEN
+    assert calls["stop_words"] == ["<|im_end|>"]
+
+    # Registration is idempotent: the second call leaves the entry alone.
+    before = dict(calls)
+    lf_template.register()
+    assert calls == before
+
+
+def _install_fake_swift(monkeypatch, *, with_model: bool = True):
+    meta = types.SimpleNamespace(template=None)
+    model_mapping = (
+        {"turbo_lingbot_vla_v2_6b": meta} if with_model else {}
+    )
+    template_mapping = {"qwen3_vl": object()}
+
+    swift = types.ModuleType("swift")
+    swift.__path__ = []
+    model = types.ModuleType("swift.model")
+    model.__path__ = []
+    model_meta = types.ModuleType("swift.model.model_meta")
+    model_meta.MODEL_MAPPING = model_mapping
+    template = types.ModuleType("swift.template")
+    template.__path__ = []
+    template_register = types.ModuleType("swift.template.register")
+    template_register.TEMPLATE_MAPPING = template_mapping
+
+    for name, module in {
+        "swift": swift,
+        "swift.model": model,
+        "swift.model.model_meta": model_meta,
+        "swift.template": template,
+        "swift.template.register": template_register,
+    }.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    return meta
+
+
+def test_swift_template_wiring(monkeypatch):
+    meta = _install_fake_swift(monkeypatch)
+
+    swift_template.register()
+
+    assert meta.template == "qwen3_vl"
+
+
+def test_swift_template_wiring_is_optional(monkeypatch):
+    _install_fake_swift(monkeypatch, with_model=False)
+
+    swift_template.register()

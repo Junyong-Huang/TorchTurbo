@@ -18,6 +18,11 @@ from .configuration_lingbot_vla_v2_6b import (
     load_vla_config,
 )
 from .model import TurboLingbotVLAV2ForConditionalGeneration
+from .sft_data import (
+    LingbotVLAV2SFTCollator,
+    LingbotVLAV2SFTTemplate,
+    SFT_OUTPUT_KEYS,
+)
 from .moe import (
     EXPERT_PARALLEL_SHARD_DIMS,
     ExpertParallelLayout,
@@ -43,11 +48,14 @@ __all__ = [
     "LingbotVLAV2Capabilities",
     "LingbotVLAV2Config",
     "LingbotTokenMoe",
+    "LingbotVLAV2SFTCollator",
+    "LingbotVLAV2SFTTemplate",
     "MOE_BACKEND_EAGER",
     "MOE_BACKEND_FUSED",
     "MultiModalCapabilities",
     "SUPPORTED_MOE_BACKENDS",
     "SequenceCapabilities",
+    "SFT_OUTPUT_KEYS",
     "SharedExpertMLP",
     "TrainingCapabilities",
     "TurboLingbotVLAV2ForConditionalGeneration",

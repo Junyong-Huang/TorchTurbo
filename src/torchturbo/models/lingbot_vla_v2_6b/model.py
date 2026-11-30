@@ -2,10 +2,10 @@
 
 The adapter owns the TurboModel lifecycle: registration, module-tree layout,
 parameter groups and the attention backend policy. The Qwen3-VL backbone is
-the public ``Qwen3VLForConditionalGeneration`` stack; the flow-matching action
-head and the token-MoE action expert are added by their own tasks, so this
-module reserves the checkpoint module paths and the VLA projections without
-duplicating those implementations.
+the public ``Qwen3VLForConditionalGeneration`` stack; the token-MoE action
+expert is added by its own task, and the flow-matching action head is built by
+:mod:`action_head` over the projection modules this module keeps at their
+checkpoint paths.
 
 The checkpoint module tree is preserved:
 
@@ -38,6 +38,7 @@ from torchturbo.runtime import get_device_runtime
 from ..base import TurboVLMModel
 from ..modules.attention.ulysses import SequenceParallelInputSlicingSpec
 from ..registry import register_model
+from .action_head import ActionHeadProjections, FlowMatchingActionHead
 from .configuration_lingbot_vla_v2_6b import LingbotVLAV2Config
 from .moe import build_action_expert_mlp
 
@@ -82,25 +83,24 @@ class QwenVLWithExpert(nn.Module):
 
 
 class LingbotVLAV2Model(nn.Module):
-    """VLA module tree below the adapter root."""
+    """VLA module tree below the adapter root.
+
+    The action projections stay direct children so the checkpoint module tree
+    (``model.state_proj`` and friends) is preserved; the flow-matching head
+    holds references to those modules instead of registering its own copies.
+    """
 
     def __init__(self, config: LingbotVLAV2Config) -> None:
         super().__init__()
         self.config = config
         self.qwenvl_with_expert = QwenVLWithExpert(config)
-        self.state_proj = nn.Linear(config.max_state_dim, config.expert_hidden_size)
-        self.action_in_proj = nn.Linear(
-            config.max_action_dim, config.expert_hidden_size
-        )
-        self.action_out_proj = nn.Linear(
-            config.expert_hidden_size, config.max_action_dim
-        )
-        self.action_time_mlp_in = nn.Linear(
-            2 * config.expert_hidden_size, config.expert_hidden_size
-        )
-        self.action_time_mlp_out = nn.Linear(
-            config.expert_hidden_size, config.expert_hidden_size
-        )
+        projections = ActionHeadProjections.build(config)
+        self.state_proj = projections.state_proj
+        self.action_in_proj = projections.action_in_proj
+        self.action_out_proj = projections.action_out_proj
+        self.action_time_mlp_in = projections.action_time_mlp_in
+        self.action_time_mlp_out = projections.action_time_mlp_out
+        self.action_head = FlowMatchingActionHead(config, projections)
 
     def named_vla_projections(self) -> Iterator[tuple[str, nn.Parameter]]:
         """Yield the VLA projection parameters with their checkpoint names."""
